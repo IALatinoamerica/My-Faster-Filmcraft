@@ -60,6 +60,49 @@ impl LumaKey {
     }
 }
 
+/// Color Key (`effects::key` without Ultra Key's controls): a pixel's alpha ramps from 0 to 1 as
+/// its encoded Y'CbCr (BT.709) distance from the key colour, chroma plus 0.15 × luma, goes from
+/// `tol` to `tol + soft`. The colour goes through display encoding and back, as on the CPU.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorKey {
+    /// The key colour as Y'CbCr (BT.709).
+    pub key: [f32; 3],
+    pub tol: f32,
+    pub soft: f32,
+}
+
+impl ColorKey {
+    pub(crate) fn eval(e: &EffectInstance, cx: &FxCtx) -> Self {
+        let kc = color(e, "color", cx);
+        Self {
+            key: rgb_to_ycbcr(kc[0], kc[1], kc[2], Matrix::Bt709),
+            tol: f(e, "tolerance", cx) / 255.0 * 0.6 + 0.01,
+            soft: f(e, "feather", cx) / 50.0 * 0.2 + 0.01,
+        }
+    }
+
+    /// (a feather that leaves no ramp divides by zero or less: the CPU's own result)
+    pub(crate) fn gpu_ok(&self) -> bool {
+        fin(&self.key) && fin(&[self.tol, self.soft]) && self.soft > 0.0
+    }
+
+    pub(crate) fn apply(&self, img: &mut Image) {
+        let (k, tol, soft) = (self.key, self.tol, self.soft);
+        img.px.par_chunks_mut(4).for_each(|p| {
+            if p[3] <= 0.0 {
+                return;
+            }
+            let c = enc([p[0] / p[3], p[1] / p[3], p[2] / p[3]]);
+            let ycc = rgb_to_ycbcr(c[0], c[1], c[2], Matrix::Bt709);
+            let d = ((ycc[1] - k[1]).powi(2) + (ycc[2] - k[2]).powi(2)).sqrt() + (ycc[0] - k[0]).abs() * 0.15;
+            let alpha = ((d - tol) / soft).clamp(0.0, 1.0);
+            let a = p[3] * alpha;
+            let lo = dec(c);
+            p.copy_from_slice(&[lo[0] * a, lo[1] * a, lo[2] * a, a]);
+        });
+    }
+}
+
 /// Lens Distortion: every pixel reads the picture (bilinear, transparent outside) at its offset
 /// from the centre (`cx`, `cy`) scaled by `1 − k·r²`, `r` the offset over `norm` (half the
 /// diagonal).
@@ -1196,6 +1239,9 @@ mod tests {
             ("lens_distortion", vec![]),
             ("lens_distortion", vec![("curvature", fl(-40.0)), ("h_decentering", fl(20.0)), ("v_decentering", fl(-35.0))]),
             ("lens_distortion", vec![("curvature", fl(75.0))]),
+            ("color_key", vec![]),
+            ("color_key", vec![("color", ParamValue::Color([0.0, 0.0, 0.0, 1.0])), ("tolerance", fl(24.0)), ("feather", fl(1.0))]),
+            ("color_key", vec![("color", green.clone()), ("tolerance", fl(120.0)), ("feather", fl(30.0)), ("thin", fl(3.0))]),
             ("luma_key", vec![]),
             ("luma_key", vec![("threshold", fl(60.0)), ("cutoff", fl(20.0))]),
             ("luma_key", vec![("threshold", fl(30.0)), ("cutoff", fl(30.0)), ("invert", ParamValue::Bool(true))]),
@@ -1261,7 +1307,8 @@ mod tests {
     fn hostile_parameters_are_declined_or_bounded() {
         let img = picture(40, 24);
         let bad = [f64::NAN, f64::INFINITY, -f64::INFINITY, 1e30, -1e30];
-        let numeric: [(&str, &[&str]); 9] = [
+        let numeric: [(&str, &[&str]); 10] = [
+            ("color_key", &["tolerance", "feather", "thin"]),
             ("emboss", &["direction", "relief", "contrast", "blend"]),
             ("vr_chromatic_aberrations", &["red", "green", "blue", "center_x", "center_y", "falloff"]),
             ("vr_digital_glitch", &["amplitude", "distortion", "rate", "color", "scanlines", "seed"]),

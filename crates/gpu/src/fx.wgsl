@@ -77,6 +77,7 @@ const OP_HSL_KEY: u32 = 116u;
 const OP_HSL_MEDIAN: u32 = 117u;
 const OP_HSL_FINAL: u32 = 118u;
 const OP_CHROMA: u32 = 119u;
+const OP_COLOR_KEY: u32 = 120u;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
@@ -1180,6 +1181,21 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
             }
             let blend = u.p0.x;
             return vec4(o.rgb * k, na * (1.0 - blend) + a * blend);
+        }
+        case OP_COLOR_KEY: {
+            // Color Key: p0 = the key's Y'CbCr (BT.709) and tolerance, p1.x = feather ramp
+            let o = ld(p);
+            if o.a <= 0.0 {
+                return o;
+            }
+            let c = enc(o.rgb / o.a);
+            let y = 0.2126 * c.x + (1.0 - 0.2126 - 0.0722) * c.y + 0.0722 * c.z;
+            let cb = (c.z - y) / (2.0 * (1.0 - 0.0722));
+            let cr = (c.x - y) / (2.0 * (1.0 - 0.2126));
+            let d = sqrt((cb - u.p0.y) * (cb - u.p0.y) + (cr - u.p0.z) * (cr - u.p0.z)) + abs(y - u.p0.x) * 0.15;
+            let alpha = clamp((d - u.p0.w) / u.p1.x, 0.0, 1.0);
+            let a = o.a * alpha;
+            return vec4(dec(c) * a, a);
         }
         case OP_LUMA_KEY: {
             // p0 = threshold, cutoff; i1.x = key out brights

@@ -3,8 +3,8 @@
 Round 4 (2026-11-19: a file shown twice at once reads two copies; the render bar counts decodes
 side by side) was done without a plan; its numbers are in [results.md](results.md).
 
-Round 5 (VR Chromatic Aberrations on the GPU) was also done without a plan; its numbers are in
-[results.md](results.md).
+Round 5 (VR Chromatic Aberrations on the GPU) and round 6 (Color Key on the GPU) were also done
+without a plan; their numbers are in [results.md](results.md).
 
 Decided by Bruno on 2026-11-15. Implemented the same day (results in [results.md](results.md)). Rounds 1 and 2 are implemented; their plans were
 removed (they are in the Git history, last in commit `5efbb67f`) and their numbers stay in
@@ -66,5 +66,5 @@ instead of fixing them.
    install following its section 7.
 
 A mistake in `crates/gpu/src/fx.wgsl` (even a reserved word used as a name) disables the whole
-effect stage without any message; the GPU tests then fail with "effect image". Op codes 100–119
-are taken; new ones start at 120 and must match in `fx.rs` and `fx.wgsl`.
+effect stage without any message; the GPU tests then fail with "effect image". Op codes 100–120
+are taken; new ones start at 121 and must match in `fx.rs` and `fx.wgsl`.

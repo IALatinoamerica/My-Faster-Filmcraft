@@ -221,3 +221,26 @@ Checks run: `cargo fmt`; clippy with warnings as errors on `filmcraft-render` an
 tests of `filmcraft-render` (294 pass) and `filmcraft-gpu` (65 pass). The new cases fail without
 the change (no op for the effect). Not run: the rest of section 4 of `UPDATING.md` (this round
 touches only the effect stage) and `cargo xtask ci`. Bruno checked playback in the running app.
+
+## Round 6: Color Key on the GPU
+
+`S0201 HITPAW copy 02.fcproj` (sequence `EDIT_PR_S0201 HITPAW`) has a 1080p clip keyed with Color
+Key (black, tolerance 24, feather 1) from 20.8 s to 23.9 s on Video 4. Color Key had no GPU
+version, so that clip rendered on the CPU; `sequence.cpuReport` named it. It now runs as one GPU
+pass (op 120), the same arithmetic as the CPU's `effects::key` without Ultra Key's controls.
+
+| `project`, start 20.8, 3 s | Before | After |
+|---|---|---|
+| Frames shown | 16 of 180 | 133 of 180 |
+| `sequence.cpuReport` entries | 1 | 0 |
+| Red segments of the render bar | | 0 (all yellow) |
+
+The op's CPU reference equals the effect's own CPU code (`the_ops_render_what_the_cpu_effects_render`);
+the GPU matches it within 2e-6 of a channel value, alone and in chains with Gaussian Blur.
+
+Checks run: `cargo fmt`; clippy with warnings as errors on `filmcraft-render` and `filmcraft-gpu`;
+tests of `filmcraft-render` (294 pass) and `filmcraft-gpu` (66 pass). Not run: the rest of
+section 4 of `UPDATING.md` (this round touches only the effect stage) and `cargo xtask ci`.
+
+Filmcraft Exporter already runs Color Key on the GPU (its own implementation): the same stretch
+exported with 186 GPU frames and no CPU layers, so it needed no change for this project.

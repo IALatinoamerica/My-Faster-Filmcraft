@@ -258,6 +258,7 @@ pub enum FxOp {
         samples: Vec<Resample>,
     },
     LumaKey(crate::gpufx_more::LumaKey),
+    ColorKey(crate::gpufx_more::ColorKey),
     RoundedCrop(crate::gpufx_more::RoundedCrop),
     DropShadow(crate::gpufx_more::DropShadow),
     Noise(crate::gpufx_more::Noise),
@@ -323,6 +324,7 @@ pub const GPU_EFFECTS: &[&str] = &[
     "emboss",
     "vr_digital_glitch",
     "vr_chromatic_aberrations",
+    "color_key",
 ];
 
 /// Pictures a Transform with its own shutter angle is blurred over.
@@ -599,6 +601,7 @@ impl FxOp {
                 FxOp::ResampleBlur { samples }
             }
             "luma_key" => FxOp::LumaKey(crate::gpufx_more::LumaKey::eval(e, cx)),
+            "color_key" => FxOp::ColorKey(crate::gpufx_more::ColorKey::eval(e, cx)),
             "rounded_crop" => FxOp::RoundedCrop(crate::gpufx_more::RoundedCrop::eval(e, cx, w, h)),
             "drop_shadow" => FxOp::DropShadow(crate::gpufx_more::DropShadow::eval(e, cx, w, h)),
             "noise" | "noise_legacy" => FxOp::Noise(crate::gpufx_more::Noise::eval(e, cx)),
@@ -827,6 +830,7 @@ impl FxOp {
             FxOp::MixBase { weight, .. } => weight.is_finite(),
             FxOp::Masked { op, .. } => op.gpu_ok() && !op.mixes(),
             FxOp::LumaKey(k) => k.gpu_ok(),
+            FxOp::ColorKey(k) => k.gpu_ok(),
             FxOp::RoundedCrop(c) => c.gpu_ok(),
             FxOp::DropShadow(d) => d.gpu_ok(),
             FxOp::Noise(n) => n.gpu_ok(),
@@ -1166,6 +1170,7 @@ impl FxOp {
                 });
             }
             FxOp::LumaKey(k) => k.apply(img),
+            FxOp::ColorKey(k) => k.apply(img),
             FxOp::RoundedCrop(c) => c.apply(img),
             FxOp::DropShadow(d) => d.apply(img),
             FxOp::Noise(n) => n.apply(img),

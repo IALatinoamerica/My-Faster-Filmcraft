@@ -83,6 +83,7 @@ are in the Git history). In short:
 | A file shown twice at once reads two copies | A clip that shows a file at the same time as a clip below it (lower track, or earlier on its track through a transition), at moments more than 0.5 s apart, reads a copy of the file with a decoder of its own; the two used to share one decoder that jumped back and forth at every frame (a screen recording full frame plus the same recording as a zoomed inset: 5 frames shown of 240). Clips that show the same moments still share one. Exports do the same with their own copies. | `crates/render/src/readers.rs` and `readers_tests.rs` (ours entirely); `reader_source` in the trait `SourceProvider` and the `readers::clip_source` call in `media_frame` in `crates/render/src/lib.rs`; the two `readers::clip_source` calls in `plan.rs` (`media_requests`, the GPU branch of `push_item`); `reader_source`, `Readers`, `MAX_READERS`, the `readers` field and its lines in `remove` and `clear` of `MediaPool`, and `own_readers` and `reader_source` of `PoolProvider` in `crates/engine/src/media_pool.rs`; `reader_source` of `JobProvider` in `crates/ui-egui/src/frames.rs`. Tests: `crates/render/src/readers_tests.rs` (which clip gets a copy), `crates/engine/src/readers_tests.rs` and `open_readers` in `media_pool.rs` (the pool opens, keeps and bounds the copies), `crates/ui-egui/src/frames_readers_tests.rs` (the monitors pass the copy on), each with its `mod` line in `crates/engine/src/lib.rs` and at the end of `frames.rs` |
 | Render bar: decodes side by side, titles are not effects | The bar counts the decode of a frame's media clips once, as the slowest of them, because this fork decodes them at the same time (see "Sources fetched side by side"); upstream adds them up. The text and shape layers of a title are no longer priced as effects. Three stacked 1080p HEVC recordings under two titles at 60 fps were red (28 ms) and play in full. | `side_by_side_decode` and the decode lines of `estimate_cost` in `crates/render/src/preview.rs`; the `graphic::is_layer` filter in `gpu_fx_cost`; the test `layers_decoded_side_by_side_count_the_slowest_decode_and_titles_no_effects` in `preview_tests.rs` |
 | VR Chromatic Aberrations on the GPU | The effect (monoscopic frames; over/under and side-by-side layouts stay on the CPU) no longer sends its clip, or the whole frame under an adjustment layer, to the CPU. On one adjustment layer over a whole 1080p60 sequence it took playback from 0 to about 545 frames of 600 and the render bar from all red to no red. The shader works out each pixel's shift from its own exact position, with its own sine, cosine and folding of angles (`small_sin_cos`, `sin_cos_turns`): the GPU's built-in ones are too rough near the frame's top and bottom rows. | `ChromaticAberrations` in `gpufx_more.rs`; its entry in `GPU_EFFECTS` and `FxOp::eval` in `gpufx.rs`; `chroma_step` and op code 119 (`OP_CHROMA`) in `fx.rs`; `OP_CHROMA`, `chroma`, `sample_wrap`, `small_sin_cos`, `sin_cos_turns` in `fx.wgsl`. Tests: its cases in `the_ops_render_what_the_cpu_effects_render` and `hostile_parameters_are_declined_or_bounded` in `gpufx_more.rs`, and `gpu_chromatic_aberrations_match_cpu` in `crates/gpu/src/fx_tests.rs` |
+| Color Key on the GPU | A clip keyed with Color Key no longer renders on the CPU. A 3 s stretch with one keyed 1080p clip went from 16 to 133 frames shown of 180. | `ColorKey` in `gpufx_more.rs`; its entry in `GPU_EFFECTS` and `FxOp::eval` in `gpufx.rs`; op code 120 (`OP_COLOR_KEY`) in `fx.rs` and `fx.wgsl`. Tests: its cases in `the_ops_render_what_the_cpu_effects_render` and `hostile_parameters_are_declined_or_bounded` in `gpufx_more.rs`, and `gpu_color_key_matches_cpu` in `crates/gpu/src/fx_tests.rs` |
 | App icon | A gold owl, so the fork is told apart from the installed FilmCraft. | `assets/app-icon/hicolor/*/apps/ai.storyteller.filmcraft.png` |
 
 Each optimization has tests that compare it with the CPU renderer or count the work done. They
@@ -128,6 +129,13 @@ to start, and every effect then renders on the CPU without any error on screen. 
 The disk is nearly full. Build only into this checkout's `target/`. Do not set
 `CARGO_TARGET_DIR`, make another clone or worktree, or leave temporary folders behind.
 
+**Clean up when testing is done.** Tests, `cargo check` and clippy build into `target/debug/`,
+which grows by gigabytes with every round of changes and is never needed afterwards. Once the
+tests of a task have passed (or the task ends), run `cargo clean --profile dev` from the
+repository root. It removes only `target/debug/`; the release build in `target/release/`, which
+the packaging uses, stays. Also delete any temporary folder you created, and report how much
+space was freed.
+
 ## 2. Merge the release
 
 ```sh
@@ -159,7 +167,7 @@ A conflict means upstream changed lines next to ours. The rule for each one:
 After a merge, conflict or not, check these collisions by hand, because Git cannot see them:
 
 - **Op code numbers.** Each GPU op has a number that must be the same in `crates/gpu/src/fx.rs`
-  and `crates/gpu/src/fx.wgsl` and unique in both. Ours are 100–119. If upstream's numbering
+  and `crates/gpu/src/fx.wgsl` and unique in both. Ours are 100–120. If upstream's numbering
   reaches that range, renumber ours in both files.
 - **`GPU_EFFECTS` and the `match` in `FxOp::eval`** (`gpufx.rs`): an effect name must appear once.
   If upstream added one of ours, remove upstream's entry and arm so that ours runs, and say so in
@@ -268,7 +276,7 @@ project to point elsewhere.
 Sequences: `EDIT_PR_277 News Nov 02` for `FULL TEST` and the `FX` projects of the five effects and
 Twirl; `EDIT_PR_282 News Nov 02` for `FULL TEST 02` and every `FX Color Grading` project;
 `04 Segundo corte` for `285 Gemini 4 NEON - Segundo corte`; `EDIT_PR_S0201 HITPAW` for
-`S0201 HITPAW`.
+`S0201 HITPAW` and `S0201 HITPAW copy 02`.
 
 ```sh
 P="/media/bruno/SSD 500 2 Linux/Software/Exporter test project/FULL TEST.fcproj"
@@ -358,6 +366,11 @@ A window that falls to a handful of frames means VR Chromatic Aberrations went b
 (its entry in `GPU_EFFECTS`, or the effect stage failed to start). `sequence.renderBar` on a
 copy of it must list no `"state": "red"` segment (all 28 were red before), and
 `sequence.cpuReport` must list nothing. Its recordings are also in `Obs Recordings TEMPORARY`.
+
+A fifth project, `S0201 HITPAW copy 02.fcproj` (same sequence name), has a clip keyed with Color
+Key from 20.8 s to 23.9 s. Run the same `project` command with `--start 20.8 --seconds 3`: 133
+frames shown of 180 with our work, 16 without. A run that falls to a handful of frames means
+Color Key went back to the CPU. `sequence.cpuReport` on a copy of it must list nothing.
 
 If upstream is now faster than us somewhere, that is not a reason to change anything; report it.
 

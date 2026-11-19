@@ -1252,6 +1252,26 @@ fn gpu_chromatic_aberrations_match_cpu() {
     check_chains(1920, 1080, Tick::ZERO, &[(vec![effect("vr_chromatic_aberrations", &[("red", fl(-3.0)), ("blue", fl(3.0))])], 1e-3)]);
 }
 
+/// Color Key: the alpha ramp from the key colour, alone, after a blur and before another effect.
+#[test]
+fn gpu_color_key_matches_cpu() {
+    let blur = effect("gaussian_blur", &[("blurriness", fl(4.0))]);
+    let black = effect("color_key", &[("color", ParamValue::Color([0.0, 0.0, 0.0, 1.0])), ("tolerance", fl(24.0)), ("feather", fl(1.0))]);
+    let green = effect("color_key", &[("color", ParamValue::Color([0.0, 1.0, 0.0, 1.0])), ("tolerance", fl(120.0)), ("feather", fl(30.0))]);
+    check_chains(
+        96,
+        54,
+        Tick::ZERO,
+        &[
+            (vec![effect("color_key", &[])], 2e-5),
+            (vec![black.clone()], 2e-5),
+            (vec![green.clone()], 2e-5),
+            (vec![blur.clone(), black, blur.clone()], 2e-5),
+            (vec![blur, green], 2e-5),
+        ],
+    );
+}
+
 fn curve(pts: &[[f32; 2]]) -> ParamValue {
     ParamValue::Curve(pts.to_vec())
 }

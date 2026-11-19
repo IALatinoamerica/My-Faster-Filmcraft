@@ -77,6 +77,7 @@ const OP_HSL_KEY: u32 = 116;
 const OP_HSL_MEDIAN: u32 = 117;
 const OP_HSL_FINAL: u32 = 118;
 const OP_CHROMA: u32 = 119;
+const OP_COLOR_KEY: u32 = 120;
 /// `effects::hash3`'s multiplier of the seed (the shader gets the product).
 const NOISE_SEED_MUL: u64 = 0x1656_67B1_9E37_79F9;
 
@@ -595,6 +596,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             }
         }
         FxOp::ChromaticAberrations(a) => out.extend(chroma_step(a)),
+        FxOp::ColorKey(k) => out.push(step(OP_COLOR_KEY, [0; 4], &[k.key[0], k.key[1], k.key[2], k.tol, k.soft])),
         FxOp::MixBase { weight, cov } => {
             // a plane of another size is a no-op, as on the CPU
             let fits = cov.as_ref().is_none_or(|c| (w as usize).checked_mul(h as usize) == Some(c.len()));
