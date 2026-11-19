@@ -76,6 +76,7 @@ const OP_LUT: u32 = 115u;
 const OP_HSL_KEY: u32 = 116u;
 const OP_HSL_MEDIAN: u32 = 117u;
 const OP_HSL_FINAL: u32 = 118u;
+const OP_CHROMA: u32 = 119u;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
@@ -1045,6 +1046,122 @@ fn glitch_read(p: vec2<i32>, shift: f32) -> vec4<f32> {
     return a + (b - a) * (shift - whole);
 }
 
+// `vfx::immersive`'s `sample_wrap`: bilinear, pixel centres at +0.5, wrapping sideways, rows
+// clamped.
+fn sample_wrap(x: f32, y: f32) -> vec4<f32> {
+    let s = size();
+    let fx = x - 0.5;
+    let fy = clamp(y - 0.5, 0.0, f32(s.y - 1));
+    let x0 = floor(fx);
+    let y0 = floor(fy);
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let xi = i32(x0);
+    let yi = i32(y0);
+    let xa = ((xi % s.x) + s.x) % s.x;
+    let xb = (((xi + 1) % s.x) + s.x) % s.x;
+    let ya = clamp(yi, 0, s.y - 1);
+    let yb = clamp(yi + 1, 0, s.y - 1);
+    let a = ld(vec2(xa, ya));
+    let b = ld(vec2(xb, ya));
+    let c = ld(vec2(xa, yb));
+    let d = ld(vec2(xb, yb));
+    let top = a + (b - a) * tx;
+    let bot = c + (d - c) * tx;
+    return top + (bot - top) * ty;
+}
+
+const SPHERE_PI: f32 = 3.14159265358979;
+const SPHERE_TAU: f32 = 6.28318530717959;
+
+// (sin x, 1 - cos x), by their series for |x| <= 1/2 (an eighth of a turn is under 0.8, where
+// they still hold to f32): the shader's own sine is only good to a fixed fraction, too rough for
+// the small turns of VR Chromatic Aberrations.
+fn small_sin_cos(x: f32) -> vec2<f32> {
+    if abs(x) > 0.8 {
+        return vec2(sin(x), 1.0 - cos(x));
+    }
+    let x2 = x * x;
+    let sn = x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))));
+    let omc = x2 / 2.0 * (1.0 - x2 / 12.0 * (1.0 - x2 / 30.0 * (1.0 - x2 / 56.0 * (1.0 - x2 / 90.0))));
+    return vec2(sn, omc);
+}
+
+// (sin, cos) of `n / m` turns, |n| <= m / 2, folded to an eighth of a turn and taken by their
+// series. The folds work on `n`, exactly (pixel positions are halves, sizes whole), so the angle
+// is only rounded once, as the fraction of what is left: near a pole or the far side of VR
+// Chromatic Aberrations' sphere a rounded angle would move the pixel. The shader's own sine and
+// cosine are only good to a fixed fraction, too rough near the zeros of each.
+fn sin_cos_turns(n: f32, m: f32) -> vec2<f32> {
+    let a = abs(n);
+    let back = a > m * 0.25;
+    let r = select(a, m * 0.5 - a, back);
+    let swap = r > m * 0.125;
+    let x = select(r, m * 0.25 - r, swap) / m * SPHERE_TAU;
+    let sc = small_sin_cos(x);
+    let sn = sc.x;
+    let cs = 1.0 - sc.y;
+    var o = select(vec2(sn, cs), vec2(cs, sn), swap);
+    if back {
+        o.y = -o.y;
+    }
+    if n < 0.0 {
+        o.x = -o.x;
+    }
+    return o;
+}
+
+// VR Chromatic Aberrations (`gpufx_more::ChromaticAberrations`): p0 = each channel's turn at the
+// far side (radians) and the falloff power, p1 = the centre's direction and `inverse`. The CPU
+// turns the pixel's direction and reads where it lands; here the read is the pixel's own
+// (exact) position plus how far the turn moves it, worked out from the turn alone, so that the
+// shader's rough sines and arctangents only touch that small shift.
+fn chroma(p: vec2<i32>, pc: vec2<f32>) -> vec4<f32> {
+    let s = vec2<f32>(size());
+    // longitude (pc.x / w - 1/2 turns) and latitude ((1/2 - pc.y / h) / 2 turns)
+    let lo = sin_cos_turns(pc.x - s.x * 0.5, s.x);
+    let la = sin_cos_turns(s.y * 0.5 - pc.y, s.y * 2.0);
+    let so = lo.x;
+    let cn = lo.y;
+    let sl = la.x;
+    let cl = la.y;
+    let d = vec3(cl * so, sl, cl * cn);
+    let center = u.p1.xyz;
+    let axis = cross(center, d);
+    let al = length(axis);
+    // (the angle between them: the CPU's acos of their dot product, from both sides for the
+    // shader's rough arccosine)
+    let th = atan2(al, dot(d, center));
+    var f = powf(th / SPHERE_PI, u.p0.w);
+    if u.p1.w != 0.0 {
+        f = 1.0 - f;
+    }
+    var o = ld(p);
+    if al <= 1e-9 {
+        return o;
+    }
+    let k = axis / al;
+    let kd = cross(k, d);
+    let kdot = dot(k, d);
+    for (var c = 0; c < 3; c++) {
+        let ang = u.p0[c] * f;
+        // d turned about k by -ang (Rodrigues), as d + e
+        let sc = small_sin_cos(-ang);
+        let sn = sc.x;
+        let omc = sc.y;
+        let e = -d * omc + kd * sn + k * (kdot * omc);
+        let r = d + e;
+        // the turn in longitude, measured from the pixel's own
+        let dlon = atan2(e.x * cn - e.z * so, cl + e.z * cn + e.x * so);
+        // and in latitude: cos(new latitude) is hh, and cl - hh is worked out from e
+        let hh = sqrt(r.x * r.x + r.z * r.z);
+        let dh = -(2.0 * (d.x * e.x + d.z * e.z) + e.x * e.x + e.z * e.z) / max(hh + cl, 1e-20);
+        let dlat = atan2(sl * dh + e.y * cl, hh * cl + r.y * sl);
+        o[c] = sample_wrap(pc.x + dlon / SPHERE_TAU * s.x, pc.y - dlat / SPHERE_PI * s.y)[c];
+    }
+    return o;
+}
+
 fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
     let s = size();
     let pc = vec2<f32>(p) + 0.5;
@@ -1272,6 +1389,9 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
                 o = vec4(o.rgb * (1.0 - u.p0.y * 0.6), o.a);
             }
             return o;
+        }
+        case OP_CHROMA: {
+            return chroma(p, pc);
         }
         case OP_LENS: {
             // Lens Distortion: p0 = (curvature, centre x, centre y, half diagonal)

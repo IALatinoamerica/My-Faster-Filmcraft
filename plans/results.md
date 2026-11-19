@@ -191,3 +191,33 @@ were added): clippy with warnings as errors on all six crates it lists, clean; t
 `filmcraft-render` (294), `filmcraft-gpu` (64), `filmcraft-codecs` and `filmcraft-platform` all
 pass, `filmcraft-ui-egui --lib` 360 pass, `filmcraft-engine --lib` 908 pass and only the known
 APV export test fails.
+
+## Round 5: VR Chromatic Aberrations on the GPU
+
+`S0201 HITPAW.fcproj` (sequence `EDIT_PR_S0201 HITPAW`, 1080p60, 63 s) has one adjustment layer
+over the whole sequence with VR Chromatic Aberrations (red −3, blue +3). The effect had no GPU
+version, so every frame rendered on the CPU: the render bar was red from end to end, and playback
+froze. With the effect switched off (on a copy) the same windows showed 546 and 552, so the effect
+was the whole cause.
+
+| `project`, 10 s window | Before | After |
+|---|---|---|
+| start 5 | 0 of 600 | 545 of 600 |
+| start 30 | 0 of 600 | 546 of 600 |
+| start 50 | | 509 of 600 |
+
+| `sequence.renderBar` / `sequence.cpuReport` | Before | After |
+|---|---|---|
+| Red segments | 28 of 28 | 0 (all yellow) |
+| Clips listed as rendering on the CPU | 1 (the adjustment layer) | 0 |
+
+The GPU matches the CPU to within 1e-3 of a channel value (a test picture full of one-pixel
+stripes, at 96×54 and 1920×1080); most pixels differ by under 1e-5. The largest differences are
+on the bottom row, next to the sphere's pole, where a turn of a few thousandths of a radian swings
+the longitude round. Getting there needed the shader's own sine, cosine and folding of angles:
+with the GPU's built-in ones the bottom row was off by up to 0.05.
+
+Checks run: `cargo fmt`; clippy with warnings as errors on `filmcraft-render` and `filmcraft-gpu`;
+tests of `filmcraft-render` (294 pass) and `filmcraft-gpu` (65 pass). The new cases fail without
+the change (no op for the effect). Not run: the rest of section 4 of `UPDATING.md` (this round
+touches only the effect stage) and `cargo xtask ci`. Bruno checked playback in the running app.

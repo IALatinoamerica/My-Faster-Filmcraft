@@ -1228,6 +1228,30 @@ fn gpu_emboss_and_digital_glitch_match_cpu() {
     check_chains(1920, 1080, Tick::from_seconds_f64(0.7), &[(vec![glitch], 2e-4)]);
 }
 
+/// VR Chromatic Aberrations: each channel read a little way along the sphere, wrapping around
+/// sideways. The CPU works out where in `f64`, the shader in `f32`.
+#[test]
+fn gpu_chromatic_aberrations_match_cpu() {
+    let blur = effect("gaussian_blur", &[("blurriness", fl(4.0))]);
+    let strong = effect(
+        "vr_chromatic_aberrations",
+        &[("red", fl(40.0)), ("green", fl(-25.0)), ("blue", fl(60.0)), ("center_x", fl(70.0)), ("center_y", fl(-30.0)), ("falloff", fl(10.0))],
+    );
+    check_chains(
+        96,
+        54,
+        Tick::ZERO,
+        &[
+            (vec![effect("vr_chromatic_aberrations", &[])], 1e-3),
+            (vec![effect("vr_chromatic_aberrations", &[("red", fl(-3.0)), ("blue", fl(3.0))])], 1e-3),
+            (vec![strong.clone()], 1e-3),
+            (vec![effect("vr_chromatic_aberrations", &[("red", fl(20.0)), ("falloff", fl(90.0)), ("inverse", ParamValue::Bool(true))])], 1e-3),
+            (vec![blur.clone(), strong, blur], 1e-3),
+        ],
+    );
+    check_chains(1920, 1080, Tick::ZERO, &[(vec![effect("vr_chromatic_aberrations", &[("red", fl(-3.0)), ("blue", fl(3.0))])], 1e-3)]);
+}
+
 fn curve(pts: &[[f32; 2]]) -> ParamValue {
     ParamValue::Curve(pts.to_vec())
 }

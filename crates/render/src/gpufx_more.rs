@@ -232,6 +232,95 @@ impl DigitalGlitch {
     }
 }
 
+/// VR Chromatic Aberrations on a monoscopic frame: each pixel's direction on the sphere turns
+/// about the axis from `center` to it, each colour channel by its own angle (`ab` / 100 × 0.15
+/// radians) times `((angle from the centre) / π) ^ falloff` (or one minus that, `inverse`), and the
+/// channel is read there (bilinear, wrapping sideways). Alpha stays. Every `ab` near zero: the
+/// effect does nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChromaticAberrations {
+    pub ab: [f32; 3],
+    pub center: [f64; 3],
+    pub falloff: f64,
+    pub inverse: bool,
+}
+
+type V3 = [f64; 3];
+
+fn sphere_dir(lon: f64, lat: f64) -> V3 {
+    [lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()]
+}
+
+fn dot3(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+impl ChromaticAberrations {
+    /// None for a stereoscopic layout (each view on its own: the CPU's work).
+    pub(crate) fn eval(e: &EffectInstance, cx: &FxCtx) -> Option<Self> {
+        if chv(e, "frame_layout") != 0 {
+            return None;
+        }
+        Some(Self {
+            ab: [fv(e, "red", cx), fv(e, "green", cx), fv(e, "blue", cx)],
+            center: sphere_dir((fv(e, "center_x", cx) as f64).to_radians(), (fv(e, "center_y", cx) as f64).to_radians()),
+            falloff: 0.5 + fv(e, "falloff", cx) as f64 / 50.0,
+            inverse: bv(e, "inverse"),
+        })
+    }
+
+    /// Whether the effect leaves the picture as it is.
+    pub fn is_noop(&self) -> bool {
+        self.ab.iter().all(|a| a.abs() < 1e-4)
+    }
+
+    pub(crate) fn gpu_ok(&self) -> bool {
+        fin(&self.ab) && self.center.iter().chain([&self.falloff]).all(|v| v.is_finite())
+    }
+
+    pub(crate) fn apply(&self, img: &mut Image) {
+        use std::f64::consts::{PI, TAU};
+        let (w, h) = (img.w, img.h);
+        if self.is_noop() || w == 0 || h == 0 {
+            return;
+        }
+        let (ab, center, p, inverse) = (self.ab, self.center, self.falloff, self.inverse);
+        let src = img.clone();
+        img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+            for x in 0..w {
+                let (lon, lat) = (((x as f64 + 0.5) / w as f64 - 0.5) * TAU, (0.5 - (y as f64 + 0.5) / h as f64) * PI);
+                let d = sphere_dir(lon, lat);
+                let th = dot3(d, center).clamp(-1.0, 1.0).acos();
+                let mut f = (th / PI).powf(p);
+                if inverse {
+                    f = 1.0 - f;
+                }
+                let axis = cross3(center, d);
+                let al = dot3(axis, axis).sqrt();
+                if al <= 1e-9 {
+                    continue;
+                }
+                let k = [axis[0] / al, axis[1] / al, axis[2] / al];
+                let Some(px) = row.get_mut(x * 4..x * 4 + 3) else { continue };
+                for (c, v) in px.iter_mut().enumerate() {
+                    let ang = ab[c] as f64 / 100.0 * 0.15 * f;
+                    // d turned about k by −ang (Rodrigues)
+                    let (s, co) = (-ang).sin_cos();
+                    let kd = cross3(k, d);
+                    let kdot = dot3(k, d);
+                    let r = [0, 1, 2].map(|i| d[i] * co + kd[i] * s + k[i] * kdot * (1.0 - co));
+                    let (rlon, rlat) = (r[0].atan2(r[2]), r[1].clamp(-1.0, 1.0).asin());
+                    *v = DigitalGlitch::sample_wrap(&src, (rlon / TAU + 0.5) * w as f64, (0.5 - rlat / PI) * h as f64)[c];
+                }
+            }
+        });
+    }
+}
+
 /// Texels in a row of a table an op hands to the effect stage.
 pub const TABLE_W: usize = 1024;
 /// Largest LUT the effect stage takes: the side of its cube and the entries of its shaper. A
@@ -1096,6 +1185,14 @@ mod tests {
             ("vr_digital_glitch", vec![]),
             ("vr_digital_glitch", vec![("amplitude", fl(100.0)), ("distortion", fl(9.0)), ("color", fl(80.0)), ("scanlines", fl(50.0)), ("seed", fl(7.0))]),
             ("vr_digital_glitch", vec![("amplitude", fl(0.0))]),
+            ("vr_chromatic_aberrations", vec![]),
+            ("vr_chromatic_aberrations", vec![("red", fl(-3.0)), ("blue", fl(3.0))]),
+            (
+                "vr_chromatic_aberrations",
+                vec![("red", fl(40.0)), ("green", fl(-25.0)), ("blue", fl(60.0)), ("center_x", fl(70.0)), ("center_y", fl(-30.0)), ("falloff", fl(10.0))],
+            ),
+            ("vr_chromatic_aberrations", vec![("red", fl(20.0)), ("falloff", fl(90.0)), ("inverse", ParamValue::Bool(true))]),
+            ("vr_chromatic_aberrations", vec![("red", fl(0.0)), ("green", fl(0.0)), ("blue", fl(0.0))]),
             ("lens_distortion", vec![]),
             ("lens_distortion", vec![("curvature", fl(-40.0)), ("h_decentering", fl(20.0)), ("v_decentering", fl(-35.0))]),
             ("lens_distortion", vec![("curvature", fl(75.0))]),
@@ -1164,8 +1261,9 @@ mod tests {
     fn hostile_parameters_are_declined_or_bounded() {
         let img = picture(40, 24);
         let bad = [f64::NAN, f64::INFINITY, -f64::INFINITY, 1e30, -1e30];
-        let numeric: [(&str, &[&str]); 8] = [
+        let numeric: [(&str, &[&str]); 9] = [
             ("emboss", &["direction", "relief", "contrast", "blend"]),
+            ("vr_chromatic_aberrations", &["red", "green", "blue", "center_x", "center_y", "falloff"]),
             ("vr_digital_glitch", &["amplitude", "distortion", "rate", "color", "scanlines", "seed"]),
             ("lens_distortion", &["curvature", "h_decentering", "v_decentering"]),
             ("luma_key", &["threshold", "cutoff"]),

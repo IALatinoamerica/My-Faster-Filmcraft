@@ -76,6 +76,7 @@ const OP_LUT: u32 = 115;
 const OP_HSL_KEY: u32 = 116;
 const OP_HSL_MEDIAN: u32 = 117;
 const OP_HSL_FINAL: u32 = 118;
+const OP_CHROMA: u32 = 119;
 /// `effects::hash3`'s multiplier of the seed (the shader gets the product).
 const NOISE_SEED_MUL: u64 = 0x1656_67B1_9E37_79F9;
 
@@ -593,6 +594,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
                 out.push(s);
             }
         }
+        FxOp::ChromaticAberrations(a) => out.extend(chroma_step(a)),
         FxOp::MixBase { weight, cov } => {
             // a plane of another size is a no-op, as on the CPU
             let fits = cov.as_ref().is_none_or(|c| (w as usize).checked_mul(h as usize) == Some(c.len()));
@@ -614,6 +616,18 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
         }
     }
     out
+}
+
+/// VR Chromatic Aberrations' pass: each channel's turn at the far side (radians) and the falloff
+/// power, the centre's direction and `inverse`. None when every amount is near zero (the effect
+/// does nothing).
+fn chroma_step(a: &filmcraft_render::gpufx_more::ChromaticAberrations) -> Option<Step> {
+    if a.is_noop() {
+        return None;
+    }
+    let t = a.ab.map(|v| (v as f64 / 100.0 * 0.15) as f32);
+    let c = a.center.map(|v| v as f32);
+    Some(step(OP_CHROMA, [0; 4], &[t[0], t[1], t[2], a.falloff as f32, c[0], c[1], c[2], a.inverse as u8 as f32]))
 }
 
 impl FxStage {
