@@ -130,6 +130,7 @@ pub(crate) fn item_reason(project: &Project, seq: &Sequence, item: &TrackItem, t
         ItemKind::Sequence(nested) => nested_reason(project, seq, item, nested, t, caps, nest),
         ItemKind::Graphic { .. } => (item.has_standard_effects() || item.has_opacity_masks())
             .then(|| ("a title or graphic with effects or opacity masks renders on the CPU".into(), false)),
+        ItemKind::Script(_) => None,
     }
 }
 
