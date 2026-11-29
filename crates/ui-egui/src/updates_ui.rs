@@ -32,11 +32,53 @@ pub(crate) struct Runtime {
     /// [`fork_updater`]), so nothing here can install the original app over this fork.
     #[cfg(not(target_arch = "wasm32"))]
     found: Found,
+    /// Fork: whether "Don't show again for this version" is checked in [`fork_notice`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fork_skip_checked: bool,
+    /// Fork: release tag persisted as skipped so startup checks do not nag about the same version.
+    #[cfg(not(target_arch = "wasm32"))]
+    fork_skipped: Option<String>,
+    /// Fork: file holding [`Self::fork_skipped`] in FilmCraft's data directory.
+    #[cfg(not(target_arch = "wasm32"))]
+    fork_skipped_path: Option<std::path::PathBuf>,
+    /// Fork: true while a manual Help ▸ Check for Updates is active, so it shows even a skipped tag.
+    #[cfg(not(target_arch = "wasm32"))]
+    fork_manual_check: bool,
     pub(crate) manual_window_open: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 type Found = std::sync::Arc<std::sync::Mutex<Option<craft_update::Release>>>;
+
+/// Fork: file inside FilmCraft's data directory holding the skipped release tag.
+#[cfg(not(target_arch = "wasm32"))]
+const FORK_SKIPPED_FILE: &str = "fork-skipped-update.txt";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_skipped_path() -> Option<std::path::PathBuf> {
+    filmcraft_engine::autosave::default_data_dir().map(|dir| dir.join(FORK_SKIPPED_FILE))
+}
+
+/// Fork: read the release tag the user asked not to see again, if any.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_skipped_version(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Fork: persist the release tag the user asked not to see again.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_skipped_version(path: &std::path::Path, tag: &str) {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, trimmed);
+}
 
 /// Fork: an updater whose checks keep the release they find in `found` and tell the updater that
 /// nothing is newer. The library's own prompt installs the original FilmCraft over the installed
@@ -57,11 +99,23 @@ fn fork_updater(found: &Found) -> Updater {
 }
 
 /// Fork: the notice of a newer release. Its update button is always disabled; Later closes it
-/// until the next check.
+/// until the next check, or suppresses startup notices for this release tag when the checkbox is
+/// ticked.
 #[cfg(not(target_arch = "wasm32"))]
-fn fork_notice(ctx: &egui::Context, found: &Found) {
-    let mut found = found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(release) = found.as_ref() else { return };
+fn fork_notice(ctx: &egui::Context, rt: &mut Runtime) {
+    let mut found = rt.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(release) = found.as_ref() else {
+        if !rt.check_requested && !matches!(rt.updater.status(), Status::Checking) {
+            rt.fork_manual_check = false;
+        }
+        return;
+    };
+    if !rt.fork_manual_check && rt.fork_skipped.as_deref() == Some(release.tag.as_str()) {
+        *found = None;
+        rt.fork_skip_checked = false;
+        return;
+    }
+    let tag = release.tag.clone();
     let mut close = false;
     egui::Window::new(crate::i18n::t("FilmCraft Updates"))
         .collapsible(false)
@@ -70,11 +124,13 @@ fn fork_notice(ctx: &egui::Context, found: &Found) {
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.label(format!("FilmCraft v{} to {}", env!("CARGO_PKG_VERSION"), release.tag));
+            ui.label(format!("FilmCraft v{} to {tag}", env!("CARGO_PKG_VERSION")));
             ui.add_space(6.0);
             ui.label(tl!(
                 "This copy is a fork with its own optimizations. Installing the original update would replace it, so it is updated from the fork's folder instead (UPDATING.md)."
             ));
+            ui.add_space(6.0);
+            ui.checkbox(&mut rt.fork_skip_checked, tl!("Don't show again for this version"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_enabled(false, egui::Button::new(tl!("Update and Restart")));
@@ -82,7 +138,15 @@ fn fork_notice(ctx: &egui::Context, found: &Found) {
             });
         });
     if close {
+        if rt.fork_skip_checked {
+            if let Some(path) = rt.fork_skipped_path.as_deref() {
+                write_skipped_version(path, &tag);
+            }
+            rt.fork_skipped = Some(tag);
+        }
         *found = None;
+        rt.fork_skip_checked = false;
+        rt.fork_manual_check = false;
     }
 }
 
@@ -90,11 +154,23 @@ impl Default for Runtime {
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let found = Found::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let fork_skipped_path = default_skipped_path();
+        #[cfg(not(target_arch = "wasm32"))]
+        let fork_skipped = fork_skipped_path.as_deref().and_then(read_skipped_version);
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             updater: fork_updater(&found),
             #[cfg(not(target_arch = "wasm32"))]
             found,
+            #[cfg(not(target_arch = "wasm32"))]
+            fork_skip_checked: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            fork_skipped,
+            #[cfg(not(target_arch = "wasm32"))]
+            fork_skipped_path,
+            #[cfg(not(target_arch = "wasm32"))]
+            fork_manual_check: false,
             #[cfg(not(target_arch = "wasm32"))]
             dialogs: DialogHost::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +210,7 @@ pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
         }
         app.updates_rt.check_requested = true;
         app.updates_rt.manual_window_open = true;
+        app.updates_rt.fork_manual_check = true;
         if let Some(ctx) = &app.updates_rt.repaint {
             ctx.request_repaint();
         }
@@ -183,7 +260,7 @@ pub(crate) fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
             rt.manual_window_open = false;
             rt.updater.dismiss_status();
         }
-        fork_notice(ctx, &rt.found);
+        fork_notice(ctx, rt);
         rt.manual_window_open = result_window_open(rt.manual_window_open, rt.updater.status(), rt.check_requested);
         sync_check_dialog(rt);
         rt.dialogs.run(ui);
@@ -393,12 +470,36 @@ mod tests {
         assert!(app.updates_rt.updater.prompt_open());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| text_center(s, label)),
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.rect.center().to_vec2()),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn temp_skipped_file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("filmcraft-updates-skip-{}-{}-{name}", std::process::id(), std::thread::current().name().unwrap_or("t")))
+            .join(FORK_SKIPPED_FILE)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_skipped_path(app: &mut FilmcraftApp, path: std::path::PathBuf) {
+        app.updates_rt.fork_skipped = read_skipped_version(&path);
+        app.updates_rt.fork_skipped_path = Some(path);
+    }
+
     /// Fork: a release a check found never reaches the library's prompt (whose button installs
     /// the original app); it shows in our notice, and Later is the only button that works.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn a_found_release_shows_the_fork_notice_and_not_the_installing_prompt() {
         let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        let path = temp_skipped_file("shows");
+        use_skipped_path(&mut app, path);
         let ctx = egui::Context::default();
         let release = craft_update::Release { tag: "v99.0.0".into(), version: craft_update::parse_version("99.0.0"), ..Default::default() };
         *app.updates_rt.found.lock().unwrap() = Some(release);
@@ -413,6 +514,100 @@ mod tests {
         assert!(painted.contains("v99.0.0"), "the notice names the release");
         assert!(!app.updates_rt.updater.prompt_open(), "the library's prompt stays closed");
         assert_eq!(app.updates_rt.updater.status(), &Status::Idle);
+    }
+
+    /// Fork: reading and writing the skipped release tag round-trips cleanly and creates missing
+    /// parent directories.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn skipped_version_round_trips_on_disk() {
+        let path = temp_skipped_file("roundtrip");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read_skipped_version(&path), None);
+        write_skipped_version(&path, "v99.0.0");
+        assert_eq!(read_skipped_version(&path).as_deref(), Some("v99.0.0"));
+        write_skipped_version(&path, " v99.1.0\n");
+        assert_eq!(read_skipped_version(&path).as_deref(), Some("v99.1.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fork: ticking "Don't show again for this version" and clicking Later persists the tag so
+    /// subsequent startups suppress the notice for that same version, while a newer version still
+    /// shows it.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ticking_skip_suppresses_same_version_on_restart_and_shows_newer_version() {
+        let path = temp_skipped_file("suppress");
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let run_frame = |ctx: &egui::Context, app: &mut FilmcraftApp, events: Vec<egui::Event>| {
+            crate::framework::before_input(ctx, app);
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), events, ..Default::default() },
+                |ui| show(app, ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let click_label = |ctx: &egui::Context, app: &mut FilmcraftApp, label: &str| {
+            let output = run_frame(ctx, app, vec![]);
+            let at = output.shapes.iter().find_map(|s| text_center(&s.shape, label)).unwrap_or_else(|| panic!("label {label:?} not painted"));
+            run_frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                run_frame(
+                    ctx,
+                    app,
+                    vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }],
+                );
+            }
+        };
+
+        // First launch: tick the checkbox and dismiss with Later.
+        let mut app = FilmcraftApp::new(filmcraft_engine::Session::default());
+        use_skipped_path(&mut app, path.clone());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        *app.updates_rt.found.lock().unwrap() =
+            Some(craft_update::Release { tag: "v99.0.0".into(), version: craft_update::parse_version("99.0.0"), ..Default::default() });
+        run_frame(&ctx, &mut app, vec![]);
+        click_label(&ctx, &mut app, "Don't show again for this version");
+        assert!(app.updates_rt.fork_skip_checked, "checkbox should be ticked");
+        click_label(&ctx, &mut app, "Later");
+        assert_eq!(read_skipped_version(&path).as_deref(), Some("v99.0.0"));
+        assert!(app.updates_rt.found.lock().unwrap().is_none());
+
+        // Simulated restart with the same release: suppressed.
+        let mut app2 = FilmcraftApp::new(filmcraft_engine::Session::default());
+        use_skipped_path(&mut app2, path.clone());
+        let ctx2 = egui::Context::default();
+        crate::framework::install_headless(&ctx2);
+        *app2.updates_rt.found.lock().unwrap() =
+            Some(craft_update::Release { tag: "v99.0.0".into(), version: craft_update::parse_version("99.0.0"), ..Default::default() });
+        let output = run_frame(&ctx2, &mut app2, vec![]);
+        let painted = format!("{:?}", output.shapes);
+        assert!(!painted.contains("v99.0.0"), "same skipped version stays hidden at startup");
+        assert!(app2.updates_rt.found.lock().unwrap().is_none());
+        assert!(!app2.updates_rt.updater.prompt_open());
+        assert_eq!(app2.updates_rt.updater.status(), &Status::Idle);
+
+        // Simulated restart with a different, newer release: shown again.
+        let mut app3 = FilmcraftApp::new(filmcraft_engine::Session::default());
+        use_skipped_path(&mut app3, path.clone());
+        let ctx3 = egui::Context::default();
+        crate::framework::install_headless(&ctx3);
+        *app3.updates_rt.found.lock().unwrap() =
+            Some(craft_update::Release { tag: "v99.1.0".into(), version: craft_update::parse_version("99.1.0"), ..Default::default() });
+        run_frame(&ctx3, &mut app3, vec![]);
+        let output = run_frame(&ctx3, &mut app3, vec![]);
+        let painted = format!("{:?}", output.shapes);
+        assert!(painted.contains("v99.1.0"), "a newer version still shows the fork notice");
+        assert!(!app3.updates_rt.updater.prompt_open());
+        assert_eq!(app3.updates_rt.updater.status(), &Status::Idle);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
