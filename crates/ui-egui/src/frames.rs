@@ -172,6 +172,8 @@ struct Shared {
     /// The GPU compositor uploads 16-bit planes as they are: plans leave them unconverted
     /// ([`filmcraft_gpu::prepare_with`]).
     raw16: AtomicBool,
+    /// The GPU compositor supports zero-copy Linux DMA-BUF video textures.
+    dmabuf: AtomicBool,
     /// Set (under the queue lock) when the [`FrameServer`] is dropped: the workers return.
     stop: AtomicBool,
     /// Jobs a worker has taken from the queue (counted under the queue lock) and not yet finished
@@ -404,9 +406,41 @@ struct PlanCache {
     bytes: usize,
 }
 
+fn plan_has_dmabuf(plan: &filmcraft_render::plan::FramePlan) -> bool {
+    let any_dmabuf = |ls: &[filmcraft_render::plan::PlanLayer]| ls.iter().any(|l| matches!(l.frame.data, filmcraft_frame::PixelData::Dmabuf(_)));
+    match plan {
+        filmcraft_render::plan::FramePlan::Layers { layers, .. } => any_dmabuf(layers),
+        filmcraft_render::plan::FramePlan::Composite { steps, .. } => steps.iter().any(|s| match s {
+            filmcraft_render::plan::PlanStep::Layers(ls) => any_dmabuf(ls),
+            filmcraft_render::plan::PlanStep::Transition { inputs, .. } => any_dmabuf(&inputs[0]) || any_dmabuf(&inputs[1]),
+            filmcraft_render::plan::PlanStep::Adjust { .. } => false,
+        }),
+        filmcraft_render::plan::FramePlan::Image(_) => false,
+    }
+}
+
 impl PlanCache {
     const MAX: usize = 96;
+    /// Plans holding zero-copy DMA-BUF frames lease decoder surfaces; cap them to the active
+    /// prefetch window so surfaces recycle continuously with minimal cold-surface warm-up.
+    const MAX_DMABUF: usize = 18;
     const BUDGET: usize = 1 << 30;
+
+    /// Drop DMA-BUF plans that playback has already passed so their decoder surface leases are
+    /// returned immediately and reused instead of warming up more cold surfaces.
+    fn evict_behind(&mut self, target: Target, cur: i64, dir: i64) {
+        let mut removed_bytes = 0usize;
+        self.map.retain(|k, (p, _, b)| {
+            let behind = k.target == target && (k.frame - cur) * dir < -2 && plan_has_dmabuf(&p.plan);
+            if behind {
+                removed_bytes += *b;
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(removed_bytes);
+    }
 
     fn get(&mut self, k: &FrameKey) -> Option<Arc<GpuPlan>> {
         self.clock += 1;
@@ -423,6 +457,15 @@ impl PlanCache {
         self.bytes += b;
         if let Some((_, _, old)) = self.map.insert(k, (Arc::new(p), self.clock, b)) {
             self.bytes -= old;
+        }
+        let dmabuf_count = self.map.values().filter(|(p, _, _)| plan_has_dmabuf(&p.plan)).count();
+        if dmabuf_count > Self::MAX_DMABUF {
+            let mut v: Vec<(u64, FrameKey, usize)> = self.map.iter().filter(|(_, (p, _, _))| plan_has_dmabuf(&p.plan)).map(|(k, v)| (v.1, *k, v.2)).collect();
+            v.sort_unstable_by_key(|x| x.0);
+            for (_, k, b) in v.into_iter().take(dmabuf_count - Self::MAX_DMABUF) {
+                self.map.remove(&k);
+                self.bytes -= b;
+            }
         }
         if self.map.len() > Self::MAX || self.bytes > Self::BUDGET {
             let mut v: Vec<(u64, FrameKey, usize)> = self.map.iter().map(|(k, v)| (v.1, *k, v.2)).collect();
@@ -499,7 +542,7 @@ pub const PREROLL_FRAMES: i64 = 6;
 
 /// Seconds before a scrubbed-to frame whose frames a seek still decodes in full (see
 /// [`FrameServer::request`]); earlier non-reference pictures are skipped on the way.
-pub const SCRUB_KEEP_S: f64 = 2.0;
+pub const SCRUB_KEEP_S: f64 = 0.05;
 pub const PREROLL_TIMEOUT_S: f64 = 0.5;
 
 /// How many revisions behind the project a playing monitor's picture may be while the frame due
@@ -644,6 +687,7 @@ impl FrameServer {
             workers: workers.max(1),
             stats: Mutex::new(FrameStats::default()),
             raw16: AtomicBool::new(false),
+            dmabuf: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             taken: AtomicUsize::new(0),
         });
@@ -684,6 +728,12 @@ impl FrameServer {
     /// ([`filmcraft_gpu::GpuCompositor::uploads_raw_16bit`]).
     pub fn set_raw_16bit(&self, on: bool) {
         self.shared.raw16.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the GPU compositor showing the plans imports zero-copy DMA-BUF video textures
+    /// ([`filmcraft_gpu::GpuCompositor::supports_dmabuf`]).
+    pub fn set_dmabuf(&self, on: bool) {
+        self.shared.dmabuf.store(on, Ordering::Relaxed);
     }
 
     /// Collect a [`JobRecord`] per finished job (benchmarks); `take_records` drains them.
@@ -864,7 +914,7 @@ impl FrameServer {
         let fps = rate.as_f64() * speed.abs().max(1.0) / step as f64;
         let (lead, stride) = if preroll { (1, 1) } else { playback_plan(self.render_cost(), fps, self.shared.workers) };
         if lead <= 1 {
-            // the frame due now; once the clock runs, the frames before it are late
+            // the frame due now; forward playback (including preroll) never needs frames before it
             self.request_job(FrameRequest {
                 key,
                 time: rate.tick_of(key.frame),
@@ -872,7 +922,7 @@ impl FrameServer {
                 project,
                 priority: 0,
                 prefetch: false,
-                catch_up: (!preroll && dir > 0).then_some(Tick::ZERO),
+                catch_up: (dir > 0).then_some(Tick::ZERO),
                 view: 0,
             });
         }
@@ -891,8 +941,8 @@ impl FrameServer {
         for i in 0..ahead {
             let f = key.frame + (lead + i * stride) * dir * step;
             if f >= 0 {
-                // forward play: frames before the playhead are late (reverse play skips nothing)
-                let late = (!preroll && dir > 0).then(|| rate.tick_of(f) - rate.tick_of(key.frame));
+                // forward play (including preroll): frames before the playhead are late
+                let late = (dir > 0).then(|| rate.tick_of(f) - rate.tick_of(key.frame));
                 self.request_job(FrameRequest {
                     key: FrameKey { frame: f, ..key },
                     time: rate.tick_of(f),
@@ -916,6 +966,9 @@ impl FrameServer {
             |k| k.target != target || (k.revision == rev && wanted(k, 0)),
             |k| k.target != target || (k.revision.saturating_add(PLAYING_REVISION_LAG) >= rev && k.revision <= rev && wanted(k, behind)),
         );
+        if !preroll {
+            self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).evict_behind(target, cur, dir);
+        }
     }
 
     /// Whether playback can start at `key`: the next [`PREROLL_FRAMES`] frames (up to `last`)
@@ -1239,7 +1292,8 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
             filmcraft_media::cancel::with_draft(job.key.draft, || {
                 filmcraft_media::cancel::with_background(is_background(job), || {
                     if let Target::SequencePlan(seq, caps) = job.key.target {
-                        let (plan, pv) = plan_job(job, seq, caps, pool, services, previews);
+                        let use_dmabuf = sh.dmabuf.load(Ordering::Relaxed);
+                        let (plan, pv) = filmcraft_media::cancel::with_gpu_zero_copy(use_dmabuf, || plan_job(job, seq, caps, pool, services, previews));
                         loading = filmcraft_media::pending::take();
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
                             // Convert texels for upload here, not on the UI thread when the frame is shown.

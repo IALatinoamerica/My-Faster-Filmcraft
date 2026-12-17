@@ -32,6 +32,7 @@ struct U {
 @group(0) @binding(4) var backdrop: texture_2d<f32>;
 // The alpha plane of a Y'CbCr source (ProRes 4444, ...); a dummy texture when `u.p3.y` is 0.
 @group(0) @binding(5) var tex3: texture_2d<f32>;
+@group(0) @binding(6) var lin_samp: sampler;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -50,19 +51,21 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     return out;
 }
 
+fn load4_clamped(t: texture_2d<f32>, p: vec2<f32>, lim: vec2<i32>) -> vec4<f32> {
+    let dim = vec2<f32>(textureDimensions(t));
+    let lim_f = vec2<f32>(lim);
+    // Hardware bilinear sampling (1 TMU op instead of 4 textureLoads), clamped to the visible
+    // texel centers `[0.5, lim - 0.5]` so coded padding rows (e.g. 1088 vs 1080) never bleed.
+    let uv = clamp(p, vec2(0.5), max(lim_f - 0.5, vec2(0.5))) / dim;
+    return textureSampleLevel(t, lin_samp, uv, 0.0);
+}
+
+fn load4_tex0(p: vec2<f32>, lim: vec2<i32>) -> vec4<f32> {
+    /*TEX0_SAMPLE*/
+}
+
 fn load4(t: texture_2d<f32>, p: vec2<f32>) -> vec4<f32> {
-    let d = vec2<i32>(textureDimensions(t));
-    var q = p - 0.5;
-    let rq = round(q);
-    if abs(q.x - rq.x) < 1e-4 { q.x = rq.x; }
-    if abs(q.y - rq.y) < 1e-4 { q.y = rq.y; }
-    let i = vec2<i32>(floor(q));
-    let f = q - floor(q);
-    let a = textureLoad(t, clamp(i, vec2(0), d - 1), 0);
-    let b = textureLoad(t, clamp(i + vec2(1, 0), vec2(0), d - 1), 0);
-    let cc = textureLoad(t, clamp(i + vec2(0, 1), vec2(0), d - 1), 0);
-    let dd = textureLoad(t, clamp(i + vec2(1, 1), vec2(0), d - 1), 0);
-    return mix(mix(a, b, f.x), mix(cc, dd, f.x), f.y);
+    return load4_clamped(t, p, vec2<i32>(textureDimensions(t)));
 }
 
 fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
@@ -173,17 +176,29 @@ fn sample(p: vec2<f32>) -> vec4<f32> {
     let kind = u32(u.p0.y);
     if kind == 0u {
         // rgba8 sRGB texture: loads are already linear, straight alpha
-        let c = load4(tex0, p);
+        let c = load4_tex0(p, vec2<i32>(textureDimensions(tex0)));
         return vec4(c.rgb * c.a, c.a);
     }
     if kind == 1u {
-        return load4(tex0, p);
+        return load4_tex0(p, vec2<i32>(textureDimensions(tex0)));
     }
     let cs = u.p2.z;
-    let yc = load4(tex0, p).r * cs;
     let cp = p * u.src.zw / u.src.xy;
-    let cb = load4(tex1, cp).r * cs;
-    let cr = load4(tex2, cp).r * cs;
+    var yc: f32;
+    var cb: f32;
+    var cr: f32;
+    if kind == 3u {
+        // Zero-copy biplanar DMA-BUF (NV12 / P010): tex0 is Y, tex1 is interleaved UV; clamp to
+        // visible dimensions so coded padding rows (e.g. 1088 vs 1080) are never sampled.
+        yc = load4_tex0(p, vec2<i32>(u.src.xy)).r * cs;
+        let uv = load4_clamped(tex1, cp, vec2<i32>(u.src.zw)).rg * cs;
+        cb = uv.x;
+        cr = uv.y;
+    } else {
+        yc = load4_tex0(p, vec2<i32>(textureDimensions(tex0))).r * cs;
+        cb = load4(tex1, cp).r * cs;
+        cr = load4(tex2, cp).r * cs;
+    }
     let y = (yc - u.p1.x) / u.p1.y;
     let b = (cb - u.p1.z) / u.p1.w;
     let r = (cr - u.p1.z) / u.p1.w;

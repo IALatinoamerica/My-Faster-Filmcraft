@@ -244,16 +244,22 @@ impl State {
         }
     }
 
-    /// The cached frame at `pts`, unless it is a draft frame and the request wants the exact one.
-    fn cached(&self, pts: i64, draft_ok: bool) -> Option<&Arc<VideoFrame>> {
-        self.frames.get(&pts).filter(|_| draft_ok || !self.drafts.contains(&pts))
+    /// The cached frame at `pts`, unless it is a draft frame (when exact is wanted) or a DMA-BUF
+    /// frame (when CPU pixels are wanted).
+    fn cached(&self, pts: i64, draft_ok: bool, dmabuf_ok: bool) -> Option<&Arc<VideoFrame>> {
+        self.frames.get(&pts).filter(|f| (draft_ok || !self.drafts.contains(&pts)) && (dmabuf_ok || !matches!(f.data, filmcraft_frame::PixelData::Dmabuf(_))))
     }
 
     /// The nearest usable frame at or before `pts` (robust to decoder pts quirks).
-    fn at_or_before(&self, pts: i64, draft_ok: bool) -> Option<Taken> {
-        let (pts, frame) = match self.cached(pts, draft_ok) {
+    fn at_or_before(&self, pts: i64, draft_ok: bool, dmabuf_ok: bool) -> Option<Taken> {
+        let (pts, frame) = match self.cached(pts, draft_ok, dmabuf_ok) {
             Some(f) => (pts, f),
-            None => self.frames.range(..=pts).rev().find(|(p, _)| draft_ok || !self.drafts.contains(p)).map(|(p, f)| (*p, f))?,
+            None => self
+                .frames
+                .range(..=pts)
+                .rev()
+                .find(|(p, f)| (draft_ok || !self.drafts.contains(p)) && (dmabuf_ok || !matches!(f.data, filmcraft_frame::PixelData::Dmabuf(_))))
+                .map(|(p, f)| (*p, f))?,
         };
         Some(Taken { pts, frame: frame.clone(), raw: self.raw.contains(&pts) })
     }
@@ -298,7 +304,7 @@ impl Drop for DecodingGuard {
 /// A decoder keeps its reference and in-flight pictures (hundreds of MB for a frame-threaded
 /// 4K decoder), so only this many caches keep theirs once idle: a timeline's other clips make a
 /// new one when the playhead reaches them, which costs what a seek costs.
-const MAX_LIVE_DECODERS: usize = 4;
+const MAX_LIVE_DECODERS: usize = 16;
 
 /// A cache asked for a frame this recently may be needed again soon (the next clip being
 /// prefetched, a clip the user scrubs back to): it keeps its decoder up to [`HARD_DECODERS`], and
@@ -306,7 +312,7 @@ const MAX_LIVE_DECODERS: usize = 4;
 /// within [`FRAME_BUDGET`] once it has been idle for [`RECENT`]: going back to a clip left (or
 /// paused) more than that long ago may cost a re-decode from its keyframe when other clips have
 /// filled the budget meanwhile. Frames go least recently used cache first, earliest frames first.
-const IDLE: Duration = Duration::from_secs(3);
+const IDLE: Duration = Duration::from_secs(15);
 
 /// A cache asked for a frame this recently is in use (a layer of the frame being composited): it
 /// keeps its decoder and frames whatever the count. Caches idle for less than [`IDLE`] but longer
@@ -319,12 +325,12 @@ const RECENT: Duration = Duration::from_millis(500);
 
 /// Most decoders caches idle for [`RECENT`] to [`IDLE`] keep together (a composite of a few
 /// layers plus the clips just left behind).
-const HARD_DECODERS: usize = 8;
+const HARD_DECODERS: usize = 24;
 
 /// Decoded frames all caches may hold together before idle ones give theirs up. Each cache also
 /// has its own budget, which alone let every clip on a timeline keep hundreds of MB of frames
 /// nobody was looking at.
-pub const FRAME_BUDGET: usize = 1 << 30;
+pub const FRAME_BUDGET: usize = 2 << 30;
 
 /// What the caches of a process share: the cap on live decoders and the frame budget.
 struct Pool {
@@ -538,7 +544,7 @@ const FRAME_CACHE_CEILING: usize = 384 << 20;
 /// ones before them are decoded as references only ([`VideoDecoder::set_output_from`]). A
 /// hardware decoder reads every returned picture back from the GPU, about half of what a picture
 /// costs it.
-const RETURN_BEFORE: usize = 24;
+const RETURN_BEFORE: usize = 16;
 
 /// A running decoder up to this many samples before the wanted sample's sync sample keeps going
 /// rather than restarting at the sync sample.
@@ -769,7 +775,9 @@ impl GopCache {
         // decoder can emit a burst past the playhead; pivoting on those pts used to drop the
         // wanted picture and walk the GOP again.
         let pivot = if st.pin != i64::MIN { st.pin } else { pts };
-        while st.bytes > budget && st.frames.len() > 1 {
+        const MAX_DMABUF_CACHED: usize = 16;
+        let dmabuf_over = |st: &State| st.frames.values().filter(|v| matches!(v.data, filmcraft_frame::PixelData::Dmabuf(_))).count() > MAX_DMABUF_CACHED;
+        while (st.bytes > budget || dmabuf_over(st)) && st.frames.len() > 1 {
             let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
             let mut victim = if pivot - first > last - pivot { first } else { last };
             if victim == pivot || victim == pts {
@@ -844,7 +852,8 @@ impl GopCache {
     /// ([`VideoDecoder::set_draft`]); its draft frames are cached for draft requests only, and an
     /// exact request for one re-decodes it.
     pub fn frame_late(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<Arc<VideoFrame>> {
-        let r = self.frame_late_locked(s, target, late_before).map(|t| self.finished(t));
+        let dmabuf_ok = filmcraft_media::cancel::gpu_zero_copy() && self.crop.is_none() && self.rotation == 0;
+        let r = filmcraft_media::cancel::with_gpu_zero_copy(dmabuf_ok, || self.frame_late_locked(s, target, late_before)).map(|t| self.finished(t));
         self.after_request();
         r
     }
@@ -863,7 +872,8 @@ impl GopCache {
     /// folds them into the layer's placement for free, where turning a 4K frame on the CPU at
     /// every frame of playback is too slow (#3467).
     pub fn frame_late_unturned(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<(Arc<VideoFrame>, u8)> {
-        let r = self.frame_late_locked(s, target, late_before).map(|t| {
+        let dmabuf_ok = filmcraft_media::cancel::gpu_zero_copy() && self.crop.is_none();
+        let r = filmcraft_media::cancel::with_gpu_zero_copy(dmabuf_ok, || self.frame_late_locked(s, target, late_before)).map(|t| {
             // shortcut: a clean aperture is still cut and turned on the CPU; rare outside camera files
             if !t.raw || self.crop.is_some() { (self.finished(t), 0) } else { (t.frame, self.rotation) }
         });
@@ -882,6 +892,7 @@ impl GopCache {
             return Ok(Taken { pts: want_pts, frame: self.private_frame(s, i, want_pts, n)?, raw: false });
         }
         let draft = filmcraft_media::cancel::draft();
+        let dmabuf_ok = filmcraft_media::cancel::gpu_zero_copy();
         // Idle caches' decoders released below. Declared before the lock guard, so it is dropped
         // after the guard on every return path: dropping a decoder can block (a hardware session
         // waits for its frames in flight) and must not hold this cache's lock.
@@ -891,7 +902,7 @@ impl GopCache {
         st.last_used = Instant::now();
         st.pin = want_pts;
         let background = filmcraft_media::cancel::background();
-        if let Some(frame) = st.cached(want_pts, draft).cloned() {
+        if let Some(frame) = st.cached(want_pts, draft, dmabuf_ok).cloned() {
             HITS.fetch_add(1, Ordering::Relaxed);
             // a monitor asking for a frame of a thumbnail's clip makes its decoder one in use
             st.background &= background;
@@ -988,18 +999,19 @@ impl GopCache {
             st.next += 1;
             DECODED.fetch_add(1, Ordering::Relaxed);
             keep(&mut mine, self.store_output(st, out, want_pts));
-            if st.cached(want_pts, draft).is_some() {
+            if st.cached(want_pts, draft, filmcraft_media::cancel::gpu_zero_copy()).is_some() {
                 break;
             }
         }
-        if st.cached(want_pts, draft).is_none() {
+        let dmabuf_ok = filmcraft_media::cancel::gpu_zero_copy();
+        if st.cached(want_pts, draft, dmabuf_ok).is_none() {
             let out = st.decoder.as_mut().map(|d| timed(|| d.flush())).unwrap_or_default();
             keep(&mut mine, self.store_output(st, out, want_pts));
             st.next = usize::MAX;
         }
         // nearest decoded frame at or before the wanted pts (robust to decoder pts quirks); a closer
         // frame of this decode beats an older cached one, and covers the cache having evicted it
-        match (st.at_or_before(want_pts, draft), mine) {
+        match (st.at_or_before(want_pts, draft, dmabuf_ok), mine) {
             (Some(c), Some(m)) if m.pts > c.pts => Ok(m),
             (Some(c), _) => Ok(c),
             (None, Some(m)) => Ok(m),
@@ -1093,7 +1105,7 @@ impl GopCache {
                 mine = Some(t);
             }
         }
-        match (st.at_or_before(want_pts, true), mine) {
+        match (st.at_or_before(want_pts, true, filmcraft_media::cancel::gpu_zero_copy()), mine) {
             // a closer frame of this decode beats an older cached one
             (Some(c), Some(m)) if m.pts > c.pts => Ok(m),
             (Some(c), _) => Ok(c),

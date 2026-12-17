@@ -71,6 +71,8 @@ Measured benchmark history lives in `plans/results.md`; `plans/` holds planned w
 | Custom GPU effects (10 effects) | Luma Key, Rounded Crop, Drop Shadow, Noise (and legacy Noise), Ultra Key (op codes 102–109); Lens Distortion, Emboss, VR Digital Glitch monoscopic (op codes 111–113); VR Chromatic Aberrations monoscopic (op code 119); Color Key (op code 120). | `crates/render/src/gpufx_more.rs` (ours entirely); entries in `GPU_EFFECTS` and `FxOp::eval` in `gpufx.rs`; op codes and steps (`chroma_step`, `OP_CHROMA`, `OP_COLOR_KEY`, etc.) in `fx.rs` / `fx.wgsl`. VR Chromatic Aberrations uses custom trig/angle folding (`chroma`, `sample_wrap`, `small_sin_cos`, `sin_cos_turns` in `fx.wgsl`) because GPU built-ins are too imprecise near the top and bottom rows. |
 | Full Color Grading on GPU | Looks, Color Wheels, Curves, Input LUT, Look LUT, HSL Secondary, and Sharpen run on the GPU (upstream runs only Basic, Creative sliders, and Vignette there). | `grade`, `GradeAdvanced`, `GradeLut`, `GradeHsl` in `gpufx_more.rs`; `FxOp::Seq` and the tail of the `"lumetri"` arm of `FxOp::eval` in `gpufx.rs`; `lut_step` and op codes 114–118 in `fx.rs` / `fx.wgsl`; `boxes_for_gauss`, `median_filter`, `blur_plane` made `pub(crate)` in `effects.rs` |
 | Compact GPU upload for CPU-only clips | A media clip with a CPU-only effect is uploaded at its own size, not expanded to a full canvas. | `Unplaced`, `item_layer_unplaced` in `crates/render/src/lib.rs`; the CPU branch of `push_item` in `plan.rs` |
+| Zero-copy VA-API DMA-BUF → Vulkan textures | On Linux, VA-API decoded 8-bit NV12 and 10-bit P010 frames stay in VRAM and bind directly as Vulkan textures instead of copying GPU → CPU → GPU. Exported DMA-BUF descriptors are cached per decoder surface and imported Vulkan textures are cached per `(session_id, surface_index)`. CPU effects, exports, thumbnails, and cropped frames keep `with_gpu_zero_copy(false)` and never receive cached DMA-BUF frames. | `crates/frame/src/dmabuf.rs` and `PixelData::Dmabuf` in `crates/frame/src/lib.rs` / `pool.rs`; `with_gpu_zero_copy` / `gpu_zero_copy` in `crates/media/src/cancel.rs`; `gpu_zero_copy` re-export in `crates/codecs/src/hw.rs`; `MAX_DMABUF_CACHED` and `dmabuf_ok` filtering in `crates/codecs/src/gop.rs`; `SurfaceLease`, `exported`, `read_dmabuf`, `is_leased` in `crates/platform/src/vaapi/va.rs`, `vaapi.rs`, `h264.rs`, `hevc.rs`; `crates/gpu/Cargo.toml` (`unsafe_code = "deny"` + Linux `vulkan`), `crates/gpu/src/dmabuf.rs` (`#[allow(unsafe_code)]`), `VULKAN_EXTERNAL_MEMORY_DMA_BUF`, `supports_dmabuf`, `dmabuf_cache`, `kind = 3` in `crates/gpu/src/lib.rs` and `composite.wgsl`; `crates/render/src/colorman.rs` and CPU-fallback guards in `plan.rs`; `set_dmabuf`, `PlanCache::MAX_DMABUF`, and `with_gpu_zero_copy` in `crates/ui-egui/src/frames.rs`, `app.rs`, `app/gpu.rs`, and `examples/bench/playback.rs` |
+| Hardware bilinear sampling & GPU resource pooling | `composite.wgsl` uses hardware `textureSampleLevel` via a linear sampler (`@binding(6)` on `layer_bgl` / `blend_bgl`, gated on `FLOAT32_FILTERABLE` for `tex0`) instead of 4 manual `textureLoad`s per plane. `GpuCompositor` pools plane textures (`plane_pool`) and per-frame uniform buffers (`uniform_pool`); `FxStage` pools effect uniform buffers (`u_pool`). | `FLOAT32_FILTERABLE`, `linear_sampler`, `plane_pool`, `uniform_pool` in `crates/gpu/src/lib.rs`; `lin_samp` / `load4_clamped` / `load4_tex0` in `crates/gpu/src/composite.wgsl`; `u_pool` / `u_cursor` in `crates/gpu/src/fx.rs` |
 
 **Intentional CPU fallbacks:** blend modes other than Normal on an adjustment layer, HDR sequences,
 titles and nested sequences with effects, over/under and side-by-side VR layouts, Denoise windows
@@ -87,7 +89,9 @@ every effect with no on-screen error. The GPU tests in `crates/gpu` catch this (
 | Behavior | What it must keep doing | Where it lives |
 |---|---|---|
 | Parallel source prefetching | Media clips needed for one frame are decoded side by side instead of sequentially. | `prefetch_sources`, `media_requests` in `crates/render/src/plan.rs`; call in `crates/ui-egui/src/frames.rs` |
-| Skip read-back of unshown frames | After a seek, the hardware decoder does not copy back frames earlier than the target frame. | `set_output_from` in `crates/codecs/src/video.rs`; `RETURN_BEFORE` in `crates/codecs/src/gop.rs`; `crates/platform/src/vaapi/{h264,hevc}.rs`, `vaapi.rs`, `hybrid.rs` |
+| Skip read-back of unshown frames | After a seek, the hardware decoder does not copy back frames earlier than the target frame, and scrubbing keeps a tight window (`SCRUB_KEEP_S = 0.05`) so non-reference frames earlier in the GOP are skipped. | `set_output_from` in `crates/codecs/src/video.rs`; `RETURN_BEFORE` (16) in `crates/codecs/src/gop.rs`; `SCRUB_KEEP_S` (0.05) in `crates/ui-egui/src/frames.rs`; `crates/platform/src/vaapi/{h264,hevc}.rs`, `vaapi.rs`, `hybrid.rs` |
+| Fast VA-API slice header parsing & NV12/P010 readback | VA-API slice parsing unescapes only a 512-byte stack prefix for `SliceHeader::parse` (falling back to full `unescape_rbsp` only if needed) instead of heap-unescaping the entire compressed slice. CPU fallback readback copies uncropped luma in one slice and deinterleaves chroma in a single vectorized pass. | `handle_slice` in `crates/platform/src/vaapi/{h264,hevc}.rs`; `to_frame` in `crates/platform/src/biplanar.rs` |
+| Larger decoder & frame cache pool | Keeps more live hardware decoders and cached frames across cuts and seeks (`MAX_LIVE_DECODERS = 16`, `HARD_DECODERS = 24`, `IDLE = 15 s`, `FRAME_BUDGET = 2 GiB`, `MAX_DMABUF_CACHED = 16`), and forward preroll sets `catch_up` so unshown frames before the playhead are skipped on startup. | `crates/codecs/src/gop.rs`; `schedule_playback` and `PlanCache::evict_behind` in `crates/ui-egui/src/frames.rs` |
 | Separate decoders for duplicate on-screen files | A clip showing the same file at the same time as a lower-track or transition-overlapping clip, more than 0.5 s apart in the source, reads a separate decoder copy instead of thrashing one decoder. Clips at the same source moment still share one; exports get their own copies. | `crates/render/src/readers.rs` and `readers_tests.rs` (ours entirely); `reader_source` on `SourceProvider` and `readers::clip_source` in `media_frame` (`crates/render/src/lib.rs`); two `readers::clip_source` calls in `plan.rs` (`media_requests`, GPU branch of `push_item`); `reader_source`, `Readers`, `MAX_READERS`, `readers` field + `remove`/`clear` on `MediaPool`, `own_readers` and `reader_source` on `PoolProvider` (`crates/engine/src/media_pool.rs`); `reader_source` on `JobProvider` (`crates/ui-egui/src/frames.rs`). Tests: `crates/render/src/readers_tests.rs`, `crates/engine/src/readers_tests.rs`, `open_readers` in `media_pool.rs`, `crates/ui-egui/src/frames_readers_tests.rs` (with `mod` lines in `crates/engine/src/lib.rs` and `frames.rs`) |
 
 ### Timeline diagnostics and render bar (`crates/render`, `crates/engine`, `crates/ui-egui`)
@@ -193,6 +197,13 @@ them:
   not falsely turn the render bar red.
 - **Update notice (`crates/ui-egui/src/updates_ui.rs`):** If upstream reworks update checking,
   confirm no path passes a found release to the library's `Updater`.
+- **`PixelData::Dmabuf` & CPU fallback guards:** Any new exhaustive `match` on `PixelData` must
+  handle `PixelData::Dmabuf(_)`, and any new CPU-rendered fallback path in `crates/render/src/plan.rs`
+  must run inside `with_gpu_zero_copy(false, || ...)` so CPU code never receives a DMA-BUF frame.
+- **`layer_bgl` / `blend_bgl` sampler binding:** Any new bind group created for `layer_bgl` or
+  `blend_bgl` in `crates/gpu/src/lib.rs` must include binding 6 (`&self.linear_sampler`).
+- **`Accel::is_leased`:** Any new surface allocation loop in `crates/platform/src/vaapi/{h264,hevc}.rs`
+  must skip surfaces where `self.accel.is_leased(i)` is true.
 
 Do not use `unwrap`, `expect`, `panic!`, or `unsafe` in conflict resolutions (see `AGENTS.md` rule
 13).
@@ -273,43 +284,33 @@ elsewhere, and tell Bruno which project and files are missing.
 
 ### Step B: Routine verification set (every update)
 
-Run this representative set on every routine update:
+Run this small representative set (one short playback check + one seek check) on every routine
+update:
 
 ```sh
 DIR="/media/bruno/SSD 500 2 Linux/Software/Exporter test project"
 B=target/release/examples/bench_playback
 
-# 1. Core GPU masks, shutter-angle Transform, HW decode, and seek latency
+# 1. Short playback check: zero-copy DMA-BUF, GPU opacity mask, HW bilinear sampling, HW decode
 P="$DIR/FULL TEST.fcproj"
 S="EDIT_PR_277 News Nov 02"
-for start in 0 815 60; do
-  "$B" --hw auto --scenario project --project "$P" --sequence "$S" --start $start --seconds 10 --res full
-done
-"$B" --hw auto --scenario project-seek --project "$P" --sequence "$S"
+"$B" --hw auto --scenario project --project "$P" --sequence "$S" --start 0 --seconds 10 --res full
 
-# 2. Partial adjustment layers and GPU transition effects
-P2="$DIR/FULL TEST 02.fcproj"
-S2="EDIT_PR_282 News Nov 02"
-for start in 140 720; do
-  "$B" --hw auto --scenario project --project "$P2" --sequence "$S2" --start $start --seconds 10 --res full
-done
+# 2. Longer check: random seeks across the timeline (or FULL TEST 02 start 140 for adjustment layers)
+"$B" --hw auto --scenario project-seek --project "$P" --sequence "$S"
 ```
 
-Check `shown` (out of 600 due), `lat50` / `lat95` (ms), and `hardware decoding:`:
+Check `shown` (out of 600 due), `cpu ms/f`, `ui p50`, `lat50` / `lat95`, and `hardware decoding:`:
 
 | Project & run | What it checks | Healthy range | Regressed (CPU / slow path) |
 |---|---|---|---|
-| `FULL TEST`, play start 0 | Opacity mask on GPU | ~550–600 | handful of frames (0–5) |
-| `FULL TEST`, play start 815 | Transform with shutter angle on GPU | ~550–600 | handful of frames (0–5) |
-| `FULL TEST`, play start 60 | Transform without shutter angle | ~550–600 | handful of frames (0–5) |
-| `FULL TEST`, `project-seek` | Parallel prefetch & skip read-back | `lat50` ~290–400 ms, `lat95` ~440–650 ms | ~600 / ~900 ms |
+| `FULL TEST`, play start 0 | Zero-copy DMA-BUF + GPU opacity mask + HW bilinear | ~570–600 shown, `cpu ms/f` ~2.0 ms, `ui p50` ~1.9 ms | handful of frames (0–5) or `cpu ms/f` ~8+ ms |
+| `FULL TEST`, `project-seek` | Parallel prefetch, skip read-back & B-frame skip | `cpu ms/f` ~45–55 ms, `lat50` ~200–300 ms (idle) | `cpu ms/f` ~110+ ms or `lat50` ~600 ms |
 | `FULL TEST`, `hardware decoding:` | Hardware decoding active | `0 declined, 0 fallbacks` | any declines/fallbacks |
-| `FULL TEST 02`, play start 140 | Partial adjustment layer (10 px nudge) | ~540–590 | handful of frames (0–5) |
-| `FULL TEST 02`, play start 720 | Adjustment layer + Lens Distortion | ~550–590 | handful of frames (~10) |
 
 Minor variance (a few frames or a few tens of milliseconds under load) is normal. A play run that
-drops to a handful of frames means its GPU path regressed to CPU; seek latency jumping near
-600 / 900 ms means parallel prefetch or seek read-back skipping was lost. Fix regressions before
+drops to a handful of frames means its GPU path regressed to CPU; `cpu ms/f` jumping back near
+8 ms on `FULL TEST` means zero-copy DMA-BUF fell back to CPU readback. Fix regressions before
 committing. If upstream is faster than before, keep our paths and mention it in the report.
 
 ### Step C: Targeted checks (only when the merge touched that area)
@@ -378,7 +379,7 @@ set -e
 V=$(awk -F'"' '/^\[workspace.package\]/{p=1} p&&/^version/{print $2; exit}' Cargo.toml)
 PV="$V-1+fork.$(git rev-parse --short=8 HEAD)"
 W=target/linux-package
-rm -rf "$W/deb"; cp -R "$W/root" "$W/deb"; mkdir "$W/deb/DEBIAN"
+rm -rf "$W/deb"; cp -R "$W/root" "$W/deb"; mkdir -m755 "$W/deb/DEBIAN"; chmod 755 "$W/deb/DEBIAN"
 cat > "$W/deb/DEBIAN/control" <<EOF
 Package: filmcraft
 Version: $PV

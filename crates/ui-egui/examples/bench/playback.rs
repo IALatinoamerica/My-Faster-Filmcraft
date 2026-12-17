@@ -122,10 +122,15 @@ impl Display {
             // wgpu's instance environment variables apply (`WGPU_BACKEND`, ...), as for the app's window
             let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor::new_without_display_handle().with_env());
             let adapter = pollster::block_on(instance.request_adapter(&eframe::wgpu::RequestAdapterOptions::default())).ok();
-            adapter.and_then(|a| pollster::block_on(a.request_device(&eframe::wgpu::DeviceDescriptor::default())).ok()).map(|(d, q)| {
-                let c = filmcraft_gpu::GpuCompositor::new(&d, &q);
-                (c, d)
-            })
+            adapter
+                .and_then(|a| {
+                    let desc = eframe::wgpu::DeviceDescriptor { required_features: filmcraft_gpu::optional_features(&a), ..Default::default() };
+                    pollster::block_on(a.request_device(&desc)).ok()
+                })
+                .map(|(d, q)| {
+                    let c = filmcraft_gpu::GpuCompositor::new(&d, &q);
+                    (c, d)
+                })
         } else {
             None
         };
@@ -134,6 +139,14 @@ impl Display {
 
     pub fn gpu_available(&self) -> bool {
         self.gpu.is_some()
+    }
+
+    pub fn supports_dmabuf(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|(c, _)| c.supports_dmabuf())
+    }
+
+    pub fn uploads_raw_16bit(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|(c, _)| c.uploads_raw_16bit())
     }
 
     fn target(&self, seq: ItemId) -> Target {
@@ -256,6 +269,8 @@ pub struct Bench {
 impl Bench {
     /// Play `seconds` from `start` at `scale`, refreshing like the UI.
     pub fn play(&self, s: &Session, seq: ItemId, display: &mut Display, scale: f32, start: Tick, label: &str) -> PlayReport {
+        self.server.set_raw_16bit(display.uploads_raw_16bit());
+        self.server.set_dmabuf(display.supports_dmabuf());
         let q = s.project.sequence(seq).expect("seq");
         let rate = q.settings.frame_rate;
         let end = (start + Tick::from_seconds_f64(self.seconds)).min(q.duration());
@@ -377,6 +392,8 @@ impl Bench {
 
     /// Scrub: jump to a new random frame every `dwell` and measure how long the exact frame takes.
     pub fn seek_storm(&self, s: &Session, seq: ItemId, display: &mut Display, scale: f32, jumps: usize, dwell: Duration) -> PlayReport {
+        self.server.set_raw_16bit(display.uploads_raw_16bit());
+        self.server.set_dmabuf(display.supports_dmabuf());
         let q = s.project.sequence(seq).expect("seq");
         let rate = q.settings.frame_rate;
         let frames = rate.frame_at(q.duration()).max(1);

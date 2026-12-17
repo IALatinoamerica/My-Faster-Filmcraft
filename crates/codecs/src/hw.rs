@@ -16,6 +16,7 @@ use filmcraft_isobmff::{CodecConfig, SampleEntry};
 pub use crate::hw_frame::{FrameCodec, FrameStreamInfo, PictureParams};
 use crate::video::{avcc_length_size, h264_disposable, hevc_disposable, hvcc_length_size_and_tid, sar_par, vui_color};
 use crate::{CodecError, Result};
+pub use filmcraft_media::cancel::gpu_zero_copy;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 

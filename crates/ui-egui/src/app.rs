@@ -193,6 +193,7 @@ impl FilmcraftApp {
             ));
             // a new server starts with raw 16-bit planes off: keep what the live compositor takes
             self.frames.set_raw_16bit(self.gpu.as_ref().is_some_and(|g| g.compositor.uploads_raw_16bit()));
+            self.frames.set_dmabuf(self.gpu.as_ref().is_some_and(|g| g.compositor.supports_dmabuf()));
             self.textures.clear();
             self.thumb_used.clear();
             self.tl.reset_media_caches();

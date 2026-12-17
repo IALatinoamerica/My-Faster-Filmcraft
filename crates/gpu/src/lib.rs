@@ -39,6 +39,7 @@ use filmcraft_render::Blend;
 use filmcraft_render::plan::{DeviceCaps, FramePlan, PlanLayer, PlanStep};
 
 pub mod adapter;
+mod dmabuf;
 pub mod export_renderer;
 pub mod fx;
 pub mod lut;
@@ -56,6 +57,10 @@ const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 struct Uploaded {
     /// Y, Cb, Cr (or the RGBA texture) and the alpha plane (the dummy texture when there is none).
     views: [wgpu::TextureView; 4],
+    /// Owned textures for the uploaded planes so evicted entries can return them to `plane_pool`.
+    textures: Vec<((u32, u32, wgpu::TextureFormat), wgpu::Texture, wgpu::TextureView)>,
+    /// Whether this upload holds a zero-copy DMA-BUF surface lease.
+    is_dmabuf: bool,
     kind: u32,
     code_scale: f32,
     /// Multiplier from the alpha texture's sample to alpha 0..1; 0 when the frame has no alpha plane.
@@ -88,8 +93,16 @@ pub struct GpuCompositor {
     /// Staging buffer of [`render_export_rgba8_prepared`](Self::render_export_rgba8_prepared).
     output_readback_buf: Option<(wgpu::Buffer, u64)>,
     uploads: HashMap<(usize, u32, u32), Uploaded>,
+    plane_pool: HashMap<(u32, u32, wgpu::TextureFormat), Vec<(wgpu::Texture, wgpu::TextureView)>>,
+    /// Imported Vulkan DMA-BUF textures cached by `(session_id, surface_index)` so each decoder
+    /// surface is imported once and reused on every frame with zero per-frame `vkAllocateMemory`.
+    dmabuf_cache: HashMap<(u64, usize), (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView, u64)>,
+    /// Reusable per-frame uniform buffers (avoids `create_buffer` on every layer every frame).
+    uniform_pool: Vec<wgpu::Buffer>,
+    uniform_cursor: usize,
     clock: u64,
     dummy: wgpu::TextureView,
+    linear_sampler: wgpu::Sampler,
     /// The effect stage (None on devices without compute shaders or storage textures: layers
     /// with effects are then rendered on the CPU here).
     fx: Option<fx::FxStage>,
@@ -107,12 +120,20 @@ pub struct GpuCompositor {
     /// 16-bit Y'CbCr planes upload as they are (`R16Unorm`, [`OPTIONAL_FEATURES`]) instead of
     /// being converted to half floats first.
     raw16: bool,
+    /// Zero-copy Linux DMA-BUF import (`VULKAN_EXTERNAL_MEMORY_DMA_BUF`) is enabled on this device.
+    dmabuf: bool,
 }
 
 /// Device features the compositor uses when the adapter has them; request them with
 /// [`optional_features`]. `TEXTURE_FORMAT_16BIT_NORM`: 10- and 12-bit Y'CbCr planes upload as
-/// their 16-bit codes, with no per-sample conversion on the CPU.
-pub const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+/// their 16-bit codes, with no per-sample conversion on the CPU. On Linux,
+/// `VULKAN_EXTERNAL_MEMORY_DMA_BUF` enables zero-copy VA-API → Vulkan video texture import.
+#[cfg(target_os = "linux")]
+pub const OPTIONAL_FEATURES: wgpu::Features =
+    wgpu::Features::TEXTURE_FORMAT_16BIT_NORM.union(wgpu::Features::FLOAT32_FILTERABLE).union(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+
+#[cfg(not(target_os = "linux"))]
+pub const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM.union(wgpu::Features::FLOAT32_FILTERABLE);
 
 /// The [`OPTIONAL_FEATURES`] `adapter` has, for its `DeviceDescriptor::required_features`.
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
@@ -120,14 +141,27 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 }
 
 fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    tex_entry_opt(binding, true)
+}
+
+fn tex_entry_opt(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            sample_type: wgpu::TextureSampleType::Float { filterable },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }
@@ -272,7 +306,7 @@ pub fn prepare_frame(f: &VideoFrame) -> Option<Prepared> {
         PixelData::Yuv16 { planes, bits, alpha, .. } => {
             Some(Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() })
         }
-        PixelData::Rgba8(_) | PixelData::Yuv8 { .. } => None,
+        PixelData::Rgba8(_) | PixelData::Yuv8 { .. } | PixelData::Dmabuf(_) => None,
     }
 }
 
@@ -347,10 +381,15 @@ fn fs_export(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 impl GpuCompositor {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("filmcraft-composite"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("composite.wgsl").into()),
-        });
+        let filter_tex0 = device.features().contains(wgpu::Features::FLOAT32_FILTERABLE);
+        let tex0_body = if filter_tex0 {
+            "return load4_clamped(tex0, p, lim);"
+        } else {
+            "var q = p - 0.5; let rq = round(q); if abs(q.x - rq.x) < 1e-4 { q.x = rq.x; } if abs(q.y - rq.y) < 1e-4 { q.y = rq.y; } let i = vec2<i32>(floor(q)); let f = q - floor(q); let hi = lim - 1; let a = textureLoad(tex0, clamp(i, vec2(0), hi), 0); let b = textureLoad(tex0, clamp(i + vec2(1, 0), vec2(0), hi), 0); let cc = textureLoad(tex0, clamp(i + vec2(0, 1), vec2(0), hi), 0); let dd = textureLoad(tex0, clamp(i + vec2(1, 1), vec2(0), hi), 0); return mix(mix(a, b, f.x), mix(cc, dd, f.x), f.y);"
+        };
+        let shader_src = include_str!("composite.wgsl").replace("/*TEX0_SAMPLE*/", tex0_body);
+        let shader = device
+            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("filmcraft-composite"), source: wgpu::ShaderSource::Wgsl(shader_src.into()) });
         let export_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("filmcraft-export-resolve"),
             source: wgpu::ShaderSource::Wgsl(EXPORT_RESOLVE_WGSL.into()),
@@ -364,10 +403,11 @@ impl GpuCompositor {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                tex_entry(1),
+                tex_entry_opt(1, filter_tex0),
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(5),
+                sampler_entry(6),
             ],
         });
         let blend_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -379,11 +419,12 @@ impl GpuCompositor {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                tex_entry(1),
+                tex_entry_opt(1, filter_tex0),
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(4),
                 tex_entry(5),
+                sampler_entry(6),
             ],
         });
         let final_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -503,6 +544,16 @@ impl GpuCompositor {
             view_formats: &[],
         });
         let dummy = dummy_tex.create_view(&Default::default());
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("filmcraft-linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         // The effect stage's pipelines can still be invalid on a device that passes the limits
         // check (Rgba32Float is not renderable everywhere, e.g. software Vulkan/GL). Validation
         // errors would panic, so they are captured: without the stage, effects render on the CPU.
@@ -538,8 +589,13 @@ impl GpuCompositor {
             accum_readback_buf: None,
             output_readback_buf: None,
             uploads: HashMap::new(),
+            plane_pool: HashMap::new(),
+            dmabuf_cache: HashMap::new(),
+            uniform_pool: Vec::new(),
+            uniform_cursor: 0,
             clock: 0,
             dummy,
+            linear_sampler,
             fx,
             transition: transition::PushStage::new(device),
             transition_inputs: [None, None],
@@ -549,6 +605,7 @@ impl GpuCompositor {
             cpu_adjustments: 0,
             uploaded_bytes: 0,
             raw16: device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            dmabuf: cfg!(target_os = "linux") && device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
         }
     }
 
@@ -556,6 +613,11 @@ impl GpuCompositor {
     /// textures): pass it to [`prepare_with`].
     pub fn uploads_raw_16bit(&self) -> bool {
         self.raw16
+    }
+
+    /// Whether zero-copy DMA-BUF video textures can be imported on this device.
+    pub fn supports_dmabuf(&self) -> bool {
+        self.dmabuf
     }
 
     fn target(
@@ -584,17 +646,32 @@ impl GpuCompositor {
         v
     }
 
-    fn plane_texture(&mut self, w: u32, h: u32, format: wgpu::TextureFormat, bytes: &[u8], bpp: u32) -> wgpu::TextureView {
-        let t = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("filmcraft-plane"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+    fn plane_texture(
+        &mut self,
+        w: u32,
+        h: u32,
+        format: wgpu::TextureFormat,
+        bytes: &[u8],
+        bpp: u32,
+        owned: &mut Vec<((u32, u32, wgpu::TextureFormat), wgpu::Texture, wgpu::TextureView)>,
+    ) -> wgpu::TextureView {
+        let key = (w, h, format);
+        let (t, v) = if let Some(pair) = self.plane_pool.get_mut(&key).and_then(Vec::pop) {
+            pair
+        } else {
+            let t = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("filmcraft-plane"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let v = t.create_view(&Default::default());
+            (t, v)
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytes,
@@ -602,7 +679,9 @@ impl GpuCompositor {
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         self.uploaded_bytes += bytes.len() as u64;
-        t.create_view(&Default::default())
+        let out = v.clone();
+        owned.push((key, t, v));
+        out
     }
 
     /// Upload (or reuse) the textures of a frame, using `prep` when it was converted beforehand.
@@ -612,6 +691,7 @@ impl GpuCompositor {
             PixelData::RgbaF32(d) => Arc::as_ptr(d) as *const u8 as usize,
             PixelData::Yuv8 { planes, .. } => Arc::as_ptr(&planes[0]) as *const u8 as usize,
             PixelData::Yuv16 { planes, .. } => Arc::as_ptr(&planes[0]) as *const u8 as usize,
+            PixelData::Dmabuf(d) => Arc::as_ptr(d) as usize,
         };
         let key = (id, f.width, f.height);
         self.clock += 1;
@@ -622,11 +702,14 @@ impl GpuCompositor {
         let (w, h) = (f.width, f.height);
         let d0 = self.dummy.clone();
         let dummy = || d0.clone();
+        let mut textures = Vec::with_capacity(4);
         let up = match &f.data {
             PixelData::Rgba8(d) => {
-                let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba8UnormSrgb, d, 4);
+                let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba8UnormSrgb, d, 4, &mut textures);
                 Uploaded {
                     views: [v, dummy(), dummy(), dummy()],
+                    textures,
+                    is_dmabuf: false,
                     kind: 0,
                     code_scale: 1.0,
                     alpha_scale: 0.0,
@@ -644,9 +727,11 @@ impl GpuCompositor {
                         &owned
                     }
                 };
-                let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba16Float, half, 8);
+                let v = self.plane_texture(w, h, wgpu::TextureFormat::Rgba16Float, half, 8, &mut textures);
                 Uploaded {
                     views: [v, dummy(), dummy(), dummy()],
+                    textures,
+                    is_dmabuf: false,
                     kind: 1,
                     code_scale: 1.0,
                     alpha_scale: 0.0,
@@ -658,13 +743,15 @@ impl GpuCompositor {
             PixelData::Yuv8 { planes, chroma, alpha } => {
                 let (sx, sy) = chroma.shifts();
                 let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
-                let y = self.plane_texture(w, h, wgpu::TextureFormat::R8Unorm, &planes[0], 1);
-                let u = self.plane_texture(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[1], 1);
-                let v = self.plane_texture(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[2], 1);
-                let a = alpha.as_ref().map(|a| self.plane_texture(w, h, wgpu::TextureFormat::R8Unorm, a, 1));
+                let y = self.plane_texture(w, h, wgpu::TextureFormat::R8Unorm, &planes[0], 1, &mut textures);
+                let u = self.plane_texture(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[1], 1, &mut textures);
+                let v = self.plane_texture(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[2], 1, &mut textures);
+                let a = alpha.as_ref().map(|a| self.plane_texture(w, h, wgpu::TextureFormat::R8Unorm, a, 1, &mut textures));
                 let alpha_scale = if a.is_some() { 1.0 } else { 0.0 };
                 Uploaded {
                     views: [y, u, v, a.unwrap_or_else(dummy)],
+                    textures,
+                    is_dmabuf: false,
                     kind: 2,
                     code_scale: 255.0,
                     alpha_scale,
@@ -680,11 +767,10 @@ impl GpuCompositor {
                 // (full-resolution alpha plane: its codes span 0..2^bits - 1, hence its scale)
                 let (y, u, v, a, code_scale, alpha_scale) = if prep.is_none() && self.raw16 {
                     // the codes as they are: R16Unorm samples are code / 65535
-                    let plane = |s: &mut Self, w, h, p: &[u16]| s.plane_texture(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(p), 2);
-                    let y = plane(self, w, h, &planes[0]);
-                    let u = plane(self, cw, ch, &planes[1]);
-                    let v = plane(self, cw, ch, &planes[2]);
-                    let a = alpha.as_ref().map(|a| plane(self, w, h, a));
+                    let y = self.plane_texture(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[0]), 2, &mut textures);
+                    let u = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[1]), 2, &mut textures);
+                    let v = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[2]), 2, &mut textures);
+                    let a = alpha.as_ref().map(|a| self.plane_texture(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(a), 2, &mut textures));
                     (y, u, v, a, 65535.0, 65535.0 / (scale - 1.0))
                 } else {
                     let owned;
@@ -695,22 +781,77 @@ impl GpuCompositor {
                             &owned
                         }
                     };
-                    let y = self.plane_texture(w, h, wgpu::TextureFormat::R16Float, &p.planes[0], 2);
-                    let u = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Float, &p.planes[1], 2);
-                    let v = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Float, &p.planes[2], 2);
-                    let a = alpha.as_ref().and_then(|_| p.planes.get(3)).map(|b| self.plane_texture(w, h, wgpu::TextureFormat::R16Float, b, 2));
+                    let y = self.plane_texture(w, h, wgpu::TextureFormat::R16Float, &p.planes[0], 2, &mut textures);
+                    let u = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Float, &p.planes[1], 2, &mut textures);
+                    let v = self.plane_texture(cw, ch, wgpu::TextureFormat::R16Float, &p.planes[2], 2, &mut textures);
+                    let a = alpha.as_ref().and_then(|_| p.planes.get(3)).map(|b| self.plane_texture(w, h, wgpu::TextureFormat::R16Float, b, 2, &mut textures));
                     (y, u, v, a, scale, scale / (scale - 1.0))
                 };
                 let alpha_scale = if a.is_some() { alpha_scale } else { 0.0 };
                 let _ = Chroma::C420;
                 Uploaded {
                     views: [y, u, v, a.unwrap_or_else(dummy)],
+                    textures,
+                    is_dmabuf: false,
                     kind: 2,
                     code_scale,
                     alpha_scale,
                     chroma: (cw, ch),
                     last_used: self.clock,
                     _pixels: f.data.clone(),
+                }
+            }
+            PixelData::Dmabuf(d) => {
+                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                let (y_fmt, uv_fmt, code_scale) = if d.bits > 8 {
+                    (wgpu::TextureFormat::R16Unorm, wgpu::TextureFormat::Rg16Unorm, 65535.0 / 64.0)
+                } else {
+                    (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm, 255.0)
+                };
+                let views_opt = if let Some((_, yv, _, uvv, used)) = self.dmabuf_cache.get_mut(&d.surface_key) {
+                    *used = self.clock;
+                    Some((yv.clone(), uvv.clone()))
+                } else if let (Some((yt, yv)), Some((uvt, uvv))) =
+                    (dmabuf::import_plane(&self.device, &d.planes[0], y_fmt), dmabuf::import_plane(&self.device, &d.planes[1], uv_fmt))
+                {
+                    let pair = (yv.clone(), uvv.clone());
+                    self.dmabuf_cache.insert(d.surface_key, (yt, yv, uvt, uvv, self.clock));
+                    const MAX_DMABUF_IMPORT_CACHE: usize = 256;
+                    if self.dmabuf_cache.len() > MAX_DMABUF_IMPORT_CACHE {
+                        let mut v: Vec<(u64, (u64, usize))> = self.dmabuf_cache.iter().map(|(k, e)| (e.4, *k)).collect();
+                        v.sort_unstable();
+                        for (_, k) in v.into_iter().take(self.dmabuf_cache.len() - MAX_DMABUF_IMPORT_CACHE) {
+                            self.dmabuf_cache.remove(&k);
+                        }
+                    }
+                    Some(pair)
+                } else {
+                    None
+                };
+                if let Some((yv, uvv)) = views_opt {
+                    Uploaded {
+                        views: [yv, uvv, dummy(), dummy()],
+                        textures,
+                        is_dmabuf: true,
+                        kind: 3,
+                        code_scale,
+                        alpha_scale: 0.0,
+                        chroma: (cw, ch),
+                        last_used: self.clock,
+                        _pixels: f.data.clone(),
+                    }
+                } else {
+                    Uploaded {
+                        views: [dummy(), dummy(), dummy(), dummy()],
+                        textures,
+                        is_dmabuf: false,
+                        kind: 1,
+                        code_scale: 1.0,
+                        alpha_scale: 0.0,
+                        chroma: (cw, ch),
+                        last_used: self.clock,
+                        _pixels: f.data.clone(),
+                    }
                 }
             }
         };
@@ -720,12 +861,30 @@ impl GpuCompositor {
     }
 
     /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
+    /// Zero-copy DMA-BUF uploads hold decoder surface leases, so keep at most 6 of them cached.
     fn evict_uploads(&mut self) {
+        const MAX_POOLED_PER_KEY: usize = 16;
+        const MAX_DMABUF_UPLOADS: usize = 6;
+        let dmabuf_count = self.uploads.values().filter(|u| u.is_dmabuf).count();
+        if dmabuf_count > MAX_DMABUF_UPLOADS {
+            let mut v: Vec<(u64, (usize, u32, u32))> = self.uploads.iter().filter(|(_, u)| u.is_dmabuf).map(|(k, u)| (u.last_used, *k)).collect();
+            v.sort_unstable();
+            for (_, k) in v.into_iter().take(dmabuf_count - MAX_DMABUF_UPLOADS) {
+                self.uploads.remove(&k);
+            }
+        }
         if self.uploads.len() > 24 {
             let mut v: Vec<(u64, (usize, u32, u32))> = self.uploads.iter().map(|(k, u)| (u.last_used, *k)).collect();
             v.sort_unstable();
             for (_, k) in v.into_iter().take(self.uploads.len() - 24) {
-                self.uploads.remove(&k);
+                if let Some(up) = self.uploads.remove(&k) {
+                    for (pkey, tex, view) in up.textures {
+                        let slot = self.plane_pool.entry(pkey).or_default();
+                        if slot.len() < MAX_POOLED_PER_KEY {
+                            slot.push((tex, view));
+                        }
+                    }
+                }
             }
         }
     }
@@ -736,6 +895,7 @@ impl GpuCompositor {
         let code_levels = match &f.data {
             PixelData::Yuv8 { .. } => 256.0,
             PixelData::Yuv16 { bits, .. } => (*bits as f32).exp2(),
+            PixelData::Dmabuf(d) => (d.bits as f32).exp2(),
             _ => 1.0,
         };
         Some(SrcInfo {
@@ -769,8 +929,8 @@ impl GpuCompositor {
         let (kr, kb) = src.color.matrix.kr_kb();
         let bits_scale = src.code_levels / 256.0; // 2^(bits - 8), independent of texture encoding
         let (yo, ys, co, cs) = match (src.color.range, src.kind) {
-            (Range::Limited, 2) => (16.0 * bits_scale, 219.0 * bits_scale, 128.0 * bits_scale, 224.0 * bits_scale),
-            (Range::Full, 2) => (0.0, src.code_levels - 1.0, src.code_levels / 2.0, src.code_levels - 1.0),
+            (Range::Limited, 2 | 3) => (16.0 * bits_scale, 219.0 * bits_scale, 128.0 * bits_scale, 224.0 * bits_scale),
+            (Range::Full, 2 | 3) => (0.0, src.code_levels - 1.0, src.code_levels / 2.0, src.code_levels - 1.0),
             _ => (0.0, 1.0, 0.0, 1.0),
         };
         let transfer = match src.color.transfer {
@@ -845,15 +1005,23 @@ impl GpuCompositor {
         u
     }
 
-    fn uniform_buffer(&self, u: &[f32; UNIFORM_FLOATS]) -> wgpu::Buffer {
-        let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("layer-u"),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buf, 0, &bytes);
+    fn uniform_buffer(&mut self, u: &[f32; UNIFORM_FLOATS]) -> wgpu::Buffer {
+        let bytes: &[u8] = bytemuck::cast_slice(u);
+        let idx = self.uniform_cursor;
+        self.uniform_cursor += 1;
+        let buf = if let Some(b) = self.uniform_pool.get(idx) {
+            b.clone()
+        } else {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("layer-u"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.uniform_pool.push(b.clone());
+            b
+        };
+        self.queue.write_buffer(&buf, 0, bytes);
         buf
     }
 
@@ -869,6 +1037,7 @@ impl GpuCompositor {
     }
 
     fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {
+        self.uniform_cursor = 0;
         let owned;
         let (w, h, layers): (u32, u32, &[PlanLayer]) = match plan {
             FramePlan::Layers { width, height, layers } => (*width as u32, *height as u32, layers.as_slice()),
@@ -944,7 +1113,7 @@ impl GpuCompositor {
                 input: None,
             });
             // HDR / wide-gamut Y'CbCr: the planner's input transform, in the shader (#965)
-            let src = SrcInfo { input: l.input.as_ref().filter(|_| src.kind == 2).and_then(|t| t.gpu_params()), ..src };
+            let src = SrcInfo { input: l.input.as_ref().filter(|_| src.kind == 2 || src.kind == 3).and_then(|t| t.gpu_params()), ..src };
             let views = self.uploads.get(k).map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
             let job = match &l.fx {
                 Some(lfx) => {
@@ -960,6 +1129,7 @@ impl GpuCompositor {
                             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
                             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
                             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[3]) },
+                            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
                         ],
                     });
                     match self.fx.as_mut() {
@@ -1002,6 +1172,7 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex[1]) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&tex[2]) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&tex[3]) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
             ];
             let (layout, region) = match (&backdrop_view, l.blend.reads_destination()) {
                 (Some(b), true) => {
@@ -1197,6 +1368,7 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
             ],
         });
         let lfx = filmcraft_render::plan::LayerFx { size: (w, h), decimation: 1, turns: 0, ops: ops.to_vec() };
@@ -1211,6 +1383,7 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.dummy) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.dummy) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.dummy) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
             ],
         });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-adjust") });
@@ -1259,6 +1432,7 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[1]) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&views[2]) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[3]) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.linear_sampler) },
             ],
         });
         let stage = self.fx.as_mut()?;

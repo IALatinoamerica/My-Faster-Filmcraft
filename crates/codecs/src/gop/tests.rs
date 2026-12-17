@@ -1115,7 +1115,7 @@ fn a_seek_leaves_out_the_pictures_nobody_will_show() {
     assert_eq!(s.1.lock().unwrap().last(), Some(&Some((100 - RETURN_BEFORE as i64) * 1000)));
     assert_eq!((resets.load(Ordering::Relaxed), decodes.load(Ordering::Relaxed)), (1, 101));
     // stepping back inside what was kept decodes nothing
-    for i in [99usize, 90, 100 - RETURN_BEFORE] {
+    for i in [99usize, 100 - RETURN_BEFORE / 2, 100 - RETURN_BEFORE] {
         assert_eq!(index_of(&c.frame_late(&s, i as i64 * 1000, Some(0)).expect("frame")), i);
     }
     assert_eq!(decodes.load(Ordering::Relaxed), 101);

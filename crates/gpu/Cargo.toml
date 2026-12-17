@@ -6,8 +6,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+needless_range_loop = "allow"
+type_complexity = "allow"
+undocumented_unsafe_blocks = "deny"
 
 [dependencies]
 filmcraft-color = { workspace = true }
@@ -22,6 +32,9 @@ log = { workspace = true }
 pollster = "1"
 tempfile = "3"
 rayon = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["wgsl", "vulkan"] }
 
 [dev-dependencies]
 pollster = "1"

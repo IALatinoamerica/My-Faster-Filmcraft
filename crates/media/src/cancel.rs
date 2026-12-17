@@ -29,6 +29,26 @@ thread_local! {
     static CATCH_UP: Cell<Option<Tick>> = const { Cell::new(None) };
     static DRAFT: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    static GPU_ZERO_COPY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with zero-copy GPU DMA-BUF frame export enabled when `on` (restoring the previous
+/// setting after). Only enabled for GPU-composited monitor/playback jobs; CPU effects and exports
+/// leave this off so they always receive CPU-readable frames.
+pub fn with_gpu_zero_copy<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GPU_ZERO_COPY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(GPU_ZERO_COPY.with(|c| c.replace(on)));
+    f()
+}
+
+/// Whether the current frame job accepts zero-copy GPU DMA-BUF frames.
+pub fn gpu_zero_copy() -> bool {
+    GPU_ZERO_COPY.with(Cell::get)
 }
 
 /// Run `f` as background work when `on` (restoring the previous hint after): a thumbnail, not a
@@ -91,12 +111,13 @@ pub struct Context {
     catch_up: Option<Tick>,
     draft: bool,
     background: bool,
+    gpu_zero_copy: bool,
 }
 
 impl Context {
     /// This thread's hints.
     pub fn current() -> Self {
-        Context { cancel: shared::Context::current(), catch_up: catch_up(), draft: draft(), background: background() }
+        Context { cancel: shared::Context::current(), catch_up: catch_up(), draft: draft(), background: background(), gpu_zero_copy: gpu_zero_copy() }
     }
 
     /// Run `f` with these hints, restoring this thread's however `f` ends (a pool thread must
@@ -106,18 +127,21 @@ impl Context {
             catch_up: Option<Tick>,
             draft: bool,
             background: bool,
+            gpu_zero_copy: bool,
         }
         impl Drop for Restore {
             fn drop(&mut self) {
                 CATCH_UP.with(|c| c.set(self.catch_up));
                 DRAFT.with(|c| c.set(self.draft));
                 BACKGROUND.with(|c| c.set(self.background));
+                GPU_ZERO_COPY.with(|c| c.set(self.gpu_zero_copy));
             }
         }
         let _restore = Restore {
             catch_up: CATCH_UP.with(|c| c.replace(self.catch_up)),
             draft: DRAFT.with(|c| c.replace(self.draft)),
             background: BACKGROUND.with(|c| c.replace(self.background)),
+            gpu_zero_copy: GPU_ZERO_COPY.with(|c| c.replace(self.gpu_zero_copy)),
         };
         self.cancel.run(f)
     }

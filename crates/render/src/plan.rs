@@ -363,12 +363,12 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
     let Some(seq) = project.sequence(seq_id) else { return FramePlan::Image(crate::Image::new(1, 1)) };
     let (w, h) = output_size(seq, opts.scale);
     if whole_frame_on_cpu(project, seq, t, opts.scale, caps) {
-        return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
+        return FramePlan::Image(filmcraft_media::cancel::with_gpu_zero_copy(false, || crate::render_sequence(project, seq_id, t, opts, sources)));
     }
     let mut layers = PlanStack::default();
     push_tracks(Scene { project, seq, t, opts, caps, sources, nest: 0 }, &mut layers);
     if layers.exhausted || layers.cpu_only {
-        return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
+        return FramePlan::Image(filmcraft_media::cancel::with_gpu_zero_copy(false, || crate::render_sequence(project, seq_id, t, opts, sources)));
     }
     if opts.captions {
         for o in crate::caption_overlays(seq, t, w, h) {
@@ -381,7 +381,7 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
         }
     }
     if layers.exhausted {
-        return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
+        return FramePlan::Image(filmcraft_media::cancel::with_gpu_zero_copy(false, || crate::render_sequence(project, seq_id, t, opts, sources)));
     }
     layers.finish(w, h)
 }
@@ -886,7 +886,9 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
     let tc = filmcraft_time::format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48_000);
     let (w, h) = output_size(seq, opts.scale);
     let is_media = project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }));
-    match crate::item_layer_unplaced(project, seq, item, t, opts, sources, crate::LayerWant { tc: &tc, allow_region: false }) {
+    match filmcraft_media::cancel::with_gpu_zero_copy(false, || {
+        crate::item_layer_unplaced(project, seq, item, t, opts, sources, crate::LayerWant { tc: &tc, allow_region: false })
+    }) {
         // A media clip's effects ran on the CPU; the GPU places their picture as it places a
         // frame. Where the CPU would take its mip path (a reduction by half or more) it places the
         // picture too, and so it does for nested sequences and graphics.

@@ -184,17 +184,45 @@ impl<A: Accel> Front<A> {
     }
 
     fn handle_slice(&mut self, nal: &[u8], hdr: NalHeader, pts: i64, frames: &mut Vec<DecodedFrame>) -> Result<()> {
-        let rbsp = unescape_rbsp(nal.get(1..).unwrap_or_default());
+        let payload = nal.get(1..).unwrap_or_default();
+        let mut prefix_buf = [0u8; 512];
+        let prefix_len = {
+            let (mut i, mut o, mut zeros) = (0usize, 0usize, 0u8);
+            while i < payload.len() && o < prefix_buf.len() {
+                let Some(&b) = payload.get(i) else { break };
+                i += 1;
+                if zeros >= 2 && b == 0x03 {
+                    zeros = 0;
+                    continue;
+                }
+                if let Some(slot) = prefix_buf.get_mut(o) {
+                    *slot = b;
+                }
+                o += 1;
+                zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+            }
+            o
+        };
         let (ppss, spss) = (&self.ppss, &self.spss);
         let mut found: Option<(Arc<Pps>, Arc<Sps>)> = None;
-        let (sh, _, _) = SliceHeader::parse(&rbsp, hdr, |id| {
-            let missing = |what: String| craft_video::h264::decode::Error::MissingParameterSet(what);
-            let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("PPS {id}")))?;
-            let sps = spss.get(pps.sps_id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("SPS {}", pps.sps_id)))?;
-            found = Some((pps.clone(), sps.clone()));
-            Ok((&**pps, &**sps))
-        })
-        .map_err(decode_err)?;
+        let parse_with = |rbsp: &[u8], found: &mut Option<(Arc<Pps>, Arc<Sps>)>| {
+            *found = None;
+            SliceHeader::parse(rbsp, hdr, |id| {
+                let missing = |what: String| craft_video::h264::decode::Error::MissingParameterSet(what);
+                let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("PPS {id}")))?;
+                let sps = spss.get(pps.sps_id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("SPS {}", pps.sps_id)))?;
+                *found = Some((pps.clone(), sps.clone()));
+                Ok((&**pps, &**sps))
+            })
+        };
+        let (sh, _, _) = match parse_with(&prefix_buf[..prefix_len], &mut found) {
+            Ok(v) => v,
+            Err(_) if payload.len() > prefix_buf.len() => {
+                let rbsp = unescape_rbsp(payload);
+                parse_with(&rbsp, &mut found).map_err(decode_err)?
+            }
+            Err(e) => return Err(decode_err(e)),
+        };
         let Some((pps, sps)) = found else { return Err(decode_err("slice without a PPS")) };
         sps.check_supported().map_err(decode_err)?;
         if pps.num_slice_groups > 1 {
@@ -273,8 +301,9 @@ impl<A: Accel> Front<A> {
         }
         self.read_out(outs, frames)?;
         let poc = self.poc_state.compute(sh, sps);
-        let target =
-            (0..self.accel.surfaces().len()).find(|&i| !self.dpb.entries.iter().any(|e| e.frame.index == i)).ok_or_else(|| decode_err("no free surface"))?;
+        let target = (0..self.accel.surfaces().len())
+            .find(|&i| !self.accel.is_leased(i) && !self.dpb.entries.iter().any(|e| e.frame.index == i))
+            .ok_or_else(|| decode_err("no free surface"))?;
         self.pending = Some(Pending { target, sps: sps.clone(), pps: pps.clone(), first: sh.clone(), poc, pts, slices: Vec::new() });
         Ok(())
     }
@@ -293,7 +322,7 @@ impl<A: Accel> Front<A> {
         self.dpb.fill_frame_num_gap(self.prev_ref_frame_num, sh.frame_num, max, sps.max_num_ref_frames as usize, &mut make, &mut update);
         self.prev_ref_frame_num = (sh.frame_num + max - 1) % max;
         let used: Vec<usize> = self.dpb.entries.iter().map(|e| e.frame.index).filter(|&i| i != UNASSIGNED).collect();
-        let mut free = (0..self.accel.surfaces().len()).filter(|i| !used.contains(i));
+        let mut free = (0..self.accel.surfaces().len()).filter(|i| !self.accel.is_leased(*i) && !used.contains(i));
         let mut fills = Vec::new();
         for e in self.dpb.entries.iter_mut().filter(|e| e.frame.index == UNASSIGNED) {
             let index = free.next().ok_or_else(|| decode_err("no free surface for a frame_num gap"))?;

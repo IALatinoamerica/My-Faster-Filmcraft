@@ -348,15 +348,39 @@ impl Drop for Display {
     }
 }
 
+/// Keeps a decoded VA-API surface leased until the GPU frame is dropped.
+struct SurfaceLease {
+    leases: Arc<Vec<std::sync::atomic::AtomicBool>>,
+    index: usize,
+}
+
+impl Drop for SurfaceLease {
+    fn drop(&mut self) {
+        if let Some(flag) = self.leases.get(self.index) {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One stream's decoder: a VLD configuration of a profile, its surfaces and context, and the image
 /// pictures are read back through.
 pub struct Session {
-    /// The shared display (see [`SHARED`]), or the one that replaced it.
+    session_id: u64,
+    /// A per-session display (avoids Mesa's per-display mutex contention across concurrent
+    /// decoders), falling back to the shared display.
     display: Arc<Display>,
     config: ffi::VAConfigID,
     context: ffi::VAContextID,
     surfaces: Vec<VASurfaceID>,
+    /// Surfaces currently leased to zero-copy DMA-BUF `VideoFrame`s.
+    leases: Arc<Vec<std::sync::atomic::AtomicBool>>,
+    /// Cached DMA-BUF plane descriptors per surface index (exported once, reused on every decode).
+    exported: Vec<Option<[filmcraft_frame::dmabuf::DmabufPlane; 2]>>,
     image: Option<VAImage>,
+    /// Whether to export pictures as zero-copy DMA-BUF (cleared on failure).
+    dmabuf: bool,
     /// Whether to read pictures through `vaDeriveImage` (cleared the first time it fails).
     derive: bool,
     /// Coded size of the surfaces (luma samples).
@@ -425,8 +449,25 @@ impl Session {
             }
         }
         let config = config.ok_or(why)?;
+        let session_id = NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dmabuf = display.api.export_surface_handle.is_some();
+        let leases = Arc::new((0..count).map(|_| std::sync::atomic::AtomicBool::new(false)).collect());
+        let exported = (0..count).map(|_| None).collect();
         // From here on `Drop` releases what was made.
-        let mut s = Self { display, config, context: ffi::VA_INVALID_ID, surfaces: Vec::new(), image: None, derive: true, size, geometry };
+        let mut s = Self {
+            session_id,
+            display,
+            config,
+            context: ffi::VA_INVALID_ID,
+            surfaces: Vec::new(),
+            leases,
+            exported,
+            image: None,
+            dmabuf,
+            derive: true,
+            size,
+            geometry,
+        };
         let surfaces = s.display.create_surfaces(rt_format, size, count)?;
         s.surfaces = surfaces;
         let (w, h) = (c_int::try_from(size.0).map_err(|_| "picture too wide")?, c_int::try_from(size.1).map_err(|_| "picture too tall")?);
@@ -556,6 +597,63 @@ impl Session {
         frame
     }
 
+    /// Export surface `index` as a zero-copy biplanar DMA-BUF `VideoFrame`, leasing the surface
+    /// until the frame is dropped.
+    fn read_dmabuf(&mut self, index: usize) -> Result<VideoFrame, String> {
+        let surface = *self.surfaces.get(index).ok_or("surface out of range")?;
+        // SAFETY: `surface` is one of this session's surfaces.
+        let st = unsafe { (self.display.api.sync_surface)(self.display.dpy, surface) };
+        self.display.check(st, "vaSyncSurface")?;
+        let (_, _, w, h) = self.geometry.crop;
+        let planes = if let Some(Some(cached)) = self.exported.get(index) {
+            cached.clone()
+        } else {
+            let exp = self.display.export_surface(surface)?;
+            if exp.planes.len() < 2 {
+                return Err(format!("expected 2 DMA-BUF planes, got {}", exp.planes.len()));
+            }
+            let objects: Vec<(Arc<OwnedFd>, u64)> = exp.objects.into_iter().map(|o| (Arc::new(o.fd), o.modifier)).collect();
+            let (p0, p1) = (exp.planes[0], exp.planes[1]);
+            let (fd0, mod0) = objects.get(p0.object).ok_or("luma DMA-BUF object out of range")?;
+            let (fd1, mod1) = objects.get(p1.object).ok_or("chroma DMA-BUF object out of range")?;
+            let coded_w = exp.width.max(w);
+            let coded_h = exp.height.max(h);
+            let built = [
+                filmcraft_frame::dmabuf::DmabufPlane {
+                    fd: fd0.clone(),
+                    offset: u64::from(p0.offset),
+                    stride: u64::from(p0.pitch),
+                    modifier: *mod0,
+                    width: coded_w,
+                    height: coded_h,
+                },
+                filmcraft_frame::dmabuf::DmabufPlane {
+                    fd: fd1.clone(),
+                    offset: u64::from(p1.offset),
+                    stride: u64::from(p1.pitch),
+                    modifier: *mod1,
+                    width: coded_w.div_ceil(2),
+                    height: coded_h.div_ceil(2),
+                },
+            ];
+            if let Some(slot) = self.exported.get_mut(index) {
+                *slot = Some(built.clone());
+            }
+            built
+        };
+        if let Some(flag) = self.leases.get(index) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let lease = Arc::new(SurfaceLease { leases: self.leases.clone(), index });
+        let data = filmcraft_frame::PixelData::Dmabuf(Arc::new(filmcraft_frame::dmabuf::DmabufFrame {
+            surface_key: (self.session_id, index),
+            bits: self.geometry.bits,
+            planes,
+            _lease: lease,
+        }));
+        Ok(VideoFrame { width: w, height: h, data, color: self.geometry.color, par: self.geometry.par, pts: filmcraft_time::Tick::ZERO })
+    }
+
     /// Every sample of `image` set to mid-gray: 128 in NV12, 512 (0x8000 in the high bits of
     /// little-endian 16-bit words) in P010.
     fn write_gray(&self, image: &VAImage) -> Result<(), String> {
@@ -653,6 +751,24 @@ impl Accel for Session {
     }
 
     fn read(&mut self, index: usize) -> Result<VideoFrame, String> {
+        if self.dmabuf
+            && filmcraft_codecs::hw::gpu_zero_copy()
+            && matches!(self.geometry.bits, 8 | 10)
+            && self.geometry.crop.0 == 0
+            && self.geometry.crop.1 == 0
+        {
+            let free = self.leases.iter().filter(|f| !f.load(std::sync::atomic::Ordering::Acquire)).count();
+            let reserve = self.surfaces.len().saturating_sub(20).max(6);
+            if free > reserve {
+                match self.read_dmabuf(index) {
+                    Ok(frame) => return Ok(frame),
+                    Err(e) => {
+                        log::info!("VA-API: DMA-BUF export failed, falling back to CPU readback ({e})");
+                        self.dmabuf = false;
+                    }
+                }
+            }
+        }
         if self.derive {
             match self.read_derived(index) {
                 Ok(frame) => return Ok(frame),
@@ -664,6 +780,10 @@ impl Accel for Session {
         }
         let image = self.get_image(index)?;
         self.read_image(&image)
+    }
+
+    fn is_leased(&self, index: usize) -> bool {
+        self.leases.get(index).is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn fill(&mut self, index: usize, from: Option<usize>) -> Result<(), String> {

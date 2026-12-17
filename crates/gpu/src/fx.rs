@@ -104,6 +104,9 @@ pub(crate) struct FxStage {
     /// Uploaded coverage planes of [`FxOp::Mask`], most recently used last. The plane is kept so
     /// its address stays its identity.
     planes: Vec<(std::sync::Arc<Vec<f32>>, wgpu::TextureView)>,
+    /// Reusable per-frame uniform buffers for effect passes.
+    u_pool: Vec<wgpu::Buffer>,
+    u_cursor: usize,
 }
 
 /// One compute pass of a job.
@@ -725,6 +728,8 @@ impl FxStage {
             frames: 0,
             created: 0,
             planes: Vec::new(),
+            u_pool: Vec::new(),
+            u_cursor: 0,
         }
     }
 
@@ -734,6 +739,7 @@ impl FxStage {
     pub(crate) fn begin_frame(&mut self) {
         if self.frames == 0 {
             self.used.clear();
+            self.u_cursor = 0;
         }
         self.frames = self.frames.saturating_add(1);
     }
@@ -864,19 +870,34 @@ impl FxStage {
                 }
                 _ => None,
             };
-            let mut bytes = Vec::with_capacity(128);
+            let mut bytes = [0u8; 128];
+            let mut off = 0usize;
             for v in [s.code, w, h, 0].iter().chain(&s.i1) {
-                bytes.extend_from_slice(&v.to_le_bytes());
+                if let Some(dst_b) = bytes.get_mut(off..off + 4) {
+                    dst_b.copy_from_slice(&v.to_le_bytes());
+                }
+                off += 4;
             }
             for v in &s.p {
-                bytes.extend_from_slice(&v.to_le_bytes());
+                if let Some(dst_b) = bytes.get_mut(off..off + 4) {
+                    dst_b.copy_from_slice(&v.to_le_bytes());
+                }
+                off += 4;
             }
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("fx-u"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let idx = self.u_cursor;
+            self.u_cursor += 1;
+            let buf = if let Some(b) = self.u_pool.get(idx) {
+                b.clone()
+            } else {
+                let b = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fx-u"),
+                    size: bytes.len() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.u_pool.push(b.clone());
+                b
+            };
             queue.write_buffer(&buf, 0, &bytes);
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fx"),

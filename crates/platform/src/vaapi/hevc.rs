@@ -197,28 +197,55 @@ impl<A: Accel> Front<A> {
     }
 
     fn handle_slice(&mut self, nal: &[u8], hdr: NalHeader, pts: i64, frames: &mut Vec<DecodedFrame>) -> Result<()> {
-        let rbsp = unescape_rbsp(nal.get(2..).unwrap_or_default());
-        let first = rbsp.first().is_some_and(|b| b & 0x80 != 0);
+        let payload = nal.get(2..).unwrap_or_default();
+        let first = payload.first().is_some_and(|b| b & 0x80 != 0);
         if first {
             self.submit_pending(frames)?;
         }
         if hdr.is_rasl() && (self.skip_rasl || self.first_picture) {
             return Ok(());
         }
+        let mut prefix_buf = [0u8; 512];
+        let prefix_len = {
+            let (mut i, mut o, mut zeros) = (0usize, 0usize, 0u8);
+            while i < payload.len() && o < prefix_buf.len() {
+                let Some(&b) = payload.get(i) else { break };
+                i += 1;
+                if zeros >= 2 && b == 0x03 {
+                    zeros = 0;
+                    continue;
+                }
+                if let Some(slot) = prefix_buf.get_mut(o) {
+                    *slot = b;
+                }
+                o += 1;
+                zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+            }
+            o
+        };
         let (ppss, spss) = (&self.ppss, &self.spss);
         let prev = self.pending.as_ref().map(|p| &p.last);
-        let (sh, pps, sps) = SliceHeader::parse(
-            &rbsp,
-            hdr,
-            |id| {
-                let missing = |what: String| craft_video::hevc::decode::Error::MissingParameterSet(what);
-                let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("PPS {id}")))?;
-                let sps = spss.get(pps.sps_id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("SPS {}", pps.sps_id)))?;
-                Ok((pps.clone(), sps.clone()))
-            },
-            prev,
-        )
-        .map_err(decode_err)?;
+        let parse_with = |rbsp: &[u8]| {
+            SliceHeader::parse(
+                rbsp,
+                hdr,
+                |id| {
+                    let missing = |what: String| craft_video::hevc::decode::Error::MissingParameterSet(what);
+                    let pps = ppss.get(id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("PPS {id}")))?;
+                    let sps = spss.get(pps.sps_id as usize).and_then(Option::as_ref).ok_or_else(|| missing(format!("SPS {}", pps.sps_id)))?;
+                    Ok((pps.clone(), sps.clone()))
+                },
+                prev,
+            )
+        };
+        let (sh, pps, sps) = match parse_with(&prefix_buf[..prefix_len]) {
+            Ok(v) => v,
+            Err(_) if payload.len() > prefix_buf.len() => {
+                let rbsp = unescape_rbsp(payload);
+                parse_with(&rbsp).map_err(decode_err)?
+            }
+            Err(e) => return Err(decode_err(e)),
+        };
         sps.check_supported().map_err(decode_err)?;
         pps.check_supported().map_err(decode_err)?;
         if first {
@@ -282,7 +309,9 @@ impl<A: Accel> Front<A> {
         }
         self.read_out(outs, frames)?;
         let surfaces = self.accel.surfaces();
-        let target = (0..surfaces.len()).find(|&i| !self.dpb.entries.iter().any(|e| e.frame.index == i)).ok_or_else(|| decode_err("no free surface"))?;
+        let target = (0..surfaces.len())
+            .find(|&i| !self.accel.is_leased(i) && !self.dpb.entries.iter().any(|e| e.frame.index == i))
+            .ok_or_else(|| decode_err("no free surface"))?;
         let target_id = surfaces.get(target).copied().ok_or_else(|| decode_err("surface out of range"))?;
         let mut pic = picture_params(sps, pps, sh)?;
         pic.CurrPic = VAPictureHEVC { picture_id: target_id, pic_order_cnt: poc, flags: 0, va_reserved: [0; ffi::VA_PADDING_LOW] };
